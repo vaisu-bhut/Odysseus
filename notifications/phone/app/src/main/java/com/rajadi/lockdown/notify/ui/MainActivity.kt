@@ -282,7 +282,7 @@ private fun ReplyRow(reply: OutMessage, platform: String) {
             if (reply.status == Status.FAILED) {
                 TextButton(onClick = {
                     Outbox.retry(context, reply.id)
-                    SendWorker.enqueue(context, now = true)
+                    SendWorker.enqueue(context)
                 }) { Text("Retry") }
             }
         }
@@ -329,7 +329,7 @@ private fun WriteBody() {
                 message = message,
                 onRetry = {
                     Outbox.retry(context, message.id)
-                    SendWorker.enqueue(context, now = true)
+                    SendWorker.enqueue(context)
                 },
             )
             HorizontalDivider(color = NotifyColors.line)
@@ -434,7 +434,7 @@ private fun SettingsScreen(canCancel: Boolean, onSaved: () -> Unit, onCancel: ()
                     } else {
                         Config.save(context, url, token)
                         Outbox.requeueFailed(context)
-                        SendWorker.enqueue(context, now = true)
+                        SendWorker.enqueue(context)
                         FetchWorker.schedule(context)
                         FetchWorker.checkSoon(context)
                         onSaved()

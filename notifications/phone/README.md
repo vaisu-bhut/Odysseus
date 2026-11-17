@@ -15,7 +15,8 @@ How it behaves:
 
 - **Nothing is lost.** Notes and replies are saved on the phone first, then sent in order. No
   signal, a timeout or a busy server means it waits and tries again (30 s, then longer each time),
-  including after a restart. The inbox ignores repeats, so a retry never shows up twice.
+  including after a restart. Writing something new starts a fresh try at once, so it never waits
+  hours behind an old retry delay. The inbox ignores repeats, so a retry never shows up twice.
 - **Checks every 15 minutes** (Android's minimum for background work) and whenever the app is
   opened. The first check after setup is silent, so a month of old messages does not ring at once.
 - **At most 3 notifications at a time**, then a "more messages" summary.

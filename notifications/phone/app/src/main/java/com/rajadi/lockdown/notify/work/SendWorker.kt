@@ -61,19 +61,17 @@ class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         private const val NAME = "send-outbox"
 
         /**
-         * Queues a sending pass. Normally it runs after any pass already queued; [now] replaces a
-         * pass that is sitting out a retry delay, for the Retry button and new settings.
+         * Starts a sending pass now (as soon as there is a connection). It replaces a pass that is
+         * sitting out a retry delay, so something new never waits hours behind an old failure.
+         * A pass cut short leaves its message in SENDING, which the new pass sends again; the
+         * inbox ignores the repeat.
          */
-        fun enqueue(context: Context, now: Boolean = false) {
+        fun enqueue(context: Context) {
             val request = OneTimeWorkRequestBuilder<SendWorker>()
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build()
-            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
-                NAME,
-                if (now) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.APPEND_OR_REPLACE,
-                request,
-            )
+            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(NAME, ExistingWorkPolicy.REPLACE, request)
         }
     }
 }
