@@ -37,6 +37,13 @@ gradlew.bat testDebugUnitTest assembleDebug
 The APK is `app/build/outputs/apk/debug/app-debug.apk`. Unit tests cover when the digest is due
 (including midnight and the day the clocks change).
 
+For the real phone use `gradlew.bat assembleRelease` (`app/build/outputs/apk/release/app-release.apk`):
+optimized by R8 and several times faster on screen. It is signed with this PC's key, like the debug
+build, so it installs over it in place. It talks HTTPS only, so it cannot reach the local test server.
+
+No motion: no ripples, no scroll stretch, no screen-open animation; anything that takes a moment
+says so in plain text.
+
 ## Install on a phone locked by Keeper
 
 1. Keeper: long-press the clock, Admin, switch on **Allow app installs**.

@@ -21,8 +21,15 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // The build for the real phone. R8 strips unused code and optimizes the rest: screens
+            // built with Compose run several times faster than in a debug build.
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // Signed with this PC's own key (~/.android/debug.keystore), the same one the test builds
+            // use, so a release build installs over a test build in place. Back that file up: an app
+            // can only be updated with the key it was first installed with.
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
