@@ -1,0 +1,15 @@
+{
+  "name": "calm-inbox-windows",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Windows tray widget that shows messages sent from the calm phone.",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "icons": "tauri icon icon-source.png"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

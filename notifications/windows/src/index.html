@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Calm Inbox</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header data-tauri-drag-region>
+    <div class="title" data-tauri-drag-region>
+      <span class="name" data-tauri-drag-region>From your phone</span>
+      <span id="count" class="count" hidden></span>
+    </div>
+    <div class="actions">
+      <button id="refresh" class="icon" title="Check now" aria-label="Check now">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></svg>
+      </button>
+      <button id="pin" class="icon" title="Keep on top" aria-label="Keep on top" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h6l-1 6 3 3H7l3-3zM12 13v7"/></svg>
+      </button>
+      <button id="settings-btn" class="icon" title="Settings" aria-label="Settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/></svg>
+      </button>
+      <button id="hide" class="icon" title="Hide to tray" aria-label="Hide to tray">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main id="inbox">
+    <ul id="list" class="list"></ul>
+    <p id="empty" class="empty" hidden>Nothing yet. Messages you send from the phone show up here.</p>
+  </main>
+
+  <section id="settings" class="settings" hidden>
+    <h2>Settings</h2>
+    <label for="url">Inbox address</label>
+    <input id="url" type="url" spellcheck="false" placeholder="https://....lambda-url.us-east-1.on.aws">
+    <label for="token">Desktop token</label>
+    <input id="token" type="password" spellcheck="false" autocomplete="off">
+    <label class="check"><input id="autostart" type="checkbox"> Start with Windows</label>
+    <label class="check"><input id="notify" type="checkbox" checked> Windows notification for new messages</label>
+    <p id="settings-msg" class="hint"></p>
+    <div class="row">
+      <button id="cancel" class="secondary">Back</button>
+      <button id="save" class="primary">Save</button>
+    </div>
+  </section>
+
+  <footer id="status">Starting...</footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
