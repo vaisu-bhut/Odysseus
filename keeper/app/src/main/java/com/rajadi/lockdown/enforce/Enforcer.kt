@@ -1,5 +1,6 @@
 package com.rajadi.lockdown.enforce
 
+import android.Manifest
 import android.app.admin.DevicePolicyManager
 import android.app.admin.SystemUpdatePolicy
 import android.content.ComponentName
@@ -19,10 +20,16 @@ import com.rajadi.lockdown.admin.KeeperAdminReceiver
 import com.rajadi.lockdown.firewall.FirewallConfig
 import com.rajadi.lockdown.firewall.FirewallVpnService
 import com.rajadi.lockdown.policy.AppRule
+import com.rajadi.lockdown.policy.BluetoothMode
 import com.rajadi.lockdown.policy.Policy
+import com.rajadi.lockdown.policy.WifiMode
+import com.rajadi.lockdown.radios.BluetoothGuard
 import com.rajadi.lockdown.state.KeeperState
 import com.rajadi.lockdown.state.PermissionLedger
+import com.rajadi.lockdown.state.Window
 import com.rajadi.lockdown.ui.HomeActivity
+import java.text.DateFormat
+import java.util.Date
 
 /**
  * An allowed app as found on this phone. [pkg] is null when nothing was found for the role.
@@ -108,18 +115,26 @@ class Enforcer(context: Context) {
                 )
             }
         }
-        step(report, "Radios") { applyRadios(policy, state, report) }
+        // Each radio is its own step, so one failing cannot leave the next one unapplied.
+        step(report, "Radios") { applyWifi(policy, state, report) }
+        step(report, "Radios") { applyBluetooth(policy, state, report) }
+        step(report, "Radios") { applyNfcAndTime(policy, report) }
         step(report, "Restrictions") { applyRestrictions(policy, state, report) }
         // Location goes after restrictions so a restriction that was just lifted cannot keep it off.
         step(report, "Radios") { applyLocation(policy, report) }
+        // Kiosk mode and firewall right after the restrictions: when a maintenance window closes,
+        // Android Settings and any extra internet access end within a second, not after the slow steps.
+        step(report, "Kiosk mode") { applyLockTask(policy, state, apps, report) }
+        step(report, "Firewall") { applyFirewall(policy, apps, state, report) }
+        step(report, "USB") { reportUsb(policy, state, report) }
         step(report, "Packages") { sweepPackages(policy, apps, report) }
         step(report, "Permissions") { applyPermissions(policy, state, apps, report) }
         step(report, "Keyboards and accessibility") { applyInputAndAccessibility(report) }
         step(report, "Home screen") { applyHome(report) }
-        step(report, "Kiosk mode") { applyLockTask(policy, state, apps, report) }
-        step(report, "Firewall") { applyFirewall(apps, state, report) }
         step(report, "Lock screen") { applyKeyguard(report) }
         step(report, "System updates") { applySystemUpdates(report) }
+        // Last, once pairing is locked again and Settings is closed: what is paired now is the safe list.
+        step(report, "Radios") { takeSafeList(policy, state, report) }
         return report
     }
 
@@ -208,33 +223,32 @@ class Enforcer(context: Context) {
 
     // ---------------------------------------------------------------- radios
 
-    /** Wi-Fi testing only counts in debug mode, so it can never stay stuck on in a release policy. */
-    private fun wifiTesting(policy: Policy, state: KeeperState) = policy.debugMode && state.allowWifi
+    /** Wi-Fi testing only counts in debug mode with Wi-Fi off by policy, so it can never stay stuck on. */
+    private fun wifiTesting(policy: Policy, state: KeeperState) =
+        policy.debugMode && state.allowWifi && policy.radios.wifi == WifiMode.OFF
 
-    private fun applyRadios(policy: Policy, state: KeeperState, report: Report) {
-        val wifi = ctx.getSystemService(WifiManager::class.java)
-        val testing = wifiTesting(policy, state)
-        val wifiAllowed = policy.radios.wifi || testing
-        // Turning Wi-Fi off happens before the Wi-Fi restrictions go on. Turning it back on
-        // for testing needs those restrictions lifted first.
-        if (wifiAllowed) WIFI_KEYS.forEach { key -> runCatching { dpm.clearUserRestriction(admin, key) } }
-        @Suppress("DEPRECATION")
-        val switched = when {
-            !wifiAllowed -> wifi.setWifiEnabled(false)
-            testing -> wifi.setWifiEnabled(true)
-            else -> true
-        }
-        report.ok(
-            "Radios", "Wi-Fi",
-            when {
-                !wifiAllowed -> if (switched) "Off" else "Off by restriction"
-                testing -> "On for testing. Each app is still firewalled."
-                else -> "Allowed by policy"
-            },
-        )
+    // Admin's maintenance windows, each only where the policy makes it mean something.
+    private fun joiningWifi(policy: Policy, state: KeeperState) =
+        policy.radios.wifi == WifiMode.SAVED && state.isOpen(Window.JOIN_WIFI)
 
-        report.ok("Radios", "Bluetooth", if (policy.radios.bluetooth) "Allowed by policy" else "Off")
+    private fun pairingBluetooth(policy: Policy, state: KeeperState) =
+        policy.radios.bluetooth == BluetoothMode.SAFE_LIST && state.isOpen(Window.PAIR_BLUETOOTH)
 
+    private fun usbTransferOpen(policy: Policy, state: KeeperState) =
+        (!policy.usb.fileTransfer || !policy.usb.drives) && state.isOpen(Window.USB_TRANSFER)
+
+    private fun debuggingOpen(policy: Policy, state: KeeperState) = state.allowDebugging && !policy.debugMode
+
+    /**
+     * Bluetooth must be held off in safe-list mode: something not on the list connected or is
+     * paired, or Keeper cannot watch what connects. Worked out from the saved state, so the
+     * restrictions step gets it right even if the Bluetooth step failed.
+     */
+    private fun safeListOff(policy: Policy, state: KeeperState): Boolean =
+        policy.radios.bluetooth == BluetoothMode.SAFE_LIST && BluetoothGuard.hasRadio(ctx) &&
+            ((state.bluetoothBlocked.isNotEmpty() && !pairingBluetooth(policy, state)) || !BluetoothGuard.canUse(ctx))
+
+    private fun applyNfcAndTime(policy: Policy, report: Report) {
         val hasNfc = pm.hasSystemFeature(PackageManager.FEATURE_NFC)
         when {
             !hasNfc -> report.ok("Radios", "NFC", "This phone has no NFC hardware")
@@ -246,6 +260,125 @@ class Enforcer(context: Context) {
         dpm.setAutoTimeEnabled(admin, true)
         dpm.setAutoTimeZoneEnabled(admin, true)
         report.ok("Radios", "Time", "Set automatically by the network")
+    }
+
+    private fun applyWifi(policy: Policy, state: KeeperState, report: Report) {
+        val wifi = ctx.getSystemService(WifiManager::class.java)
+        val mode = policy.radios.wifi
+        val testing = wifiTesting(policy, state)
+        val on = mode != WifiMode.OFF || testing
+        @Suppress("DEPRECATION")
+        val switched = when {
+            // Off goes before the Wi-Fi restrictions lock it off.
+            !on -> wifi.setWifiEnabled(false)
+            mode == WifiMode.ALLOWED -> true
+            wifi.isWifiEnabled -> true // already on: the locks stay as they are
+            else -> {
+                // Switching on needs only the on/off lock lifted, for a moment; the restrictions step puts it back.
+                runCatching { dpm.clearUserRestriction(admin, "no_change_wifi_state") }
+                wifi.setWifiEnabled(true)
+            }
+        }
+        report.ok(
+            "Radios", "Wi-Fi",
+            when {
+                !on -> if (switched) "Off" else "Off by restriction"
+                testing -> "On for testing. Each app is still firewalled."
+                mode == WifiMode.ALLOWED -> "Allowed by policy"
+                joiningWifi(policy, state) ->
+                    "Saved networks only; joining a new one until ${time(state.openUntil(Window.JOIN_WIFI))}. Apps stay firewalled."
+                else -> "Saved networks only. Joining a new one needs Admin. Apps stay firewalled."
+            },
+        )
+        if (on && !switched) report.warn("Radios", "Wi-Fi", "Could not switch Wi-Fi on")
+    }
+
+    private fun applyBluetooth(policy: Policy, state: KeeperState, report: Report) {
+        when (policy.radios.bluetooth) {
+            BluetoothMode.OFF -> return report.ok("Radios", "Bluetooth", "Off")
+            BluetoothMode.ALLOWED -> return report.ok("Radios", "Bluetooth", "Allowed by policy")
+            BluetoothMode.SAFE_LIST -> Unit
+        }
+        if (!BluetoothGuard.hasRadio(ctx)) return report.ok("Radios", "Bluetooth", "This phone has no Bluetooth")
+        // Keeper needs "Nearby devices" to see what connects. As device owner it gives this to itself.
+        setGrant(self, Manifest.permission.BLUETOOTH_CONNECT, DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED)
+        if (!BluetoothGuard.canUse(ctx)) {
+            return report.fail("Radios", "Bluetooth", "Off. Keeper could not get Bluetooth access (Nearby devices), so it cannot guard a safe list.")
+        }
+        val pairing = pairingBluetooth(policy, state)
+        if (pairing) state.safeListPending = true
+        val on = BluetoothGuard.isOn(ctx)
+        val safe = state.safeDevices
+        // A settled list (not right after a pairing window): anything paired that is not on it
+        // switches Bluetooth off. Paired devices can only be read while Bluetooth is on; when it is
+        // off, the check runs the moment it comes on (BluetoothGuard).
+        if (!pairing && on && safe != null && !state.safeListPending && state.bluetoothBlocked.isEmpty()) {
+            BluetoothGuard.paired(ctx)?.firstOrNull { !BluetoothGuard.isSafe(safe, it.address) }?.let {
+                state.bluetoothBlocked = "${it.name} (${it.address}) is paired but not on the safe list"
+            }
+        }
+        if (!pairing && state.bluetoothBlocked.isNotEmpty()) {
+            BluetoothGuard.switchOff(ctx)
+            return report.fail("Radios", "Bluetooth", "Off: ${state.bluetoothBlocked}. Turn it back on in Admin.")
+        }
+        val switched = on || run {
+            // Switching on needs the off-lock lifted, for a moment; the restrictions step decides whether it returns.
+            runCatching { dpm.clearUserRestriction(admin, "no_bluetooth") }
+            BluetoothGuard.switchOn(ctx)
+        }
+        val names = safe.orEmpty().joinToString { it.name }.ifEmpty { "none yet" }
+        report.ok(
+            "Radios", "Bluetooth",
+            if (pairing) "Pairing open until ${time(state.openUntil(Window.PAIR_BLUETOOTH))}. What is paired when it closes becomes the safe list."
+            else "Safe devices only: $names. Pairing, sharing and Bluetooth settings are locked.",
+        )
+        if (!switched) report.warn("Radios", "Bluetooth", "Could not switch Bluetooth on")
+    }
+
+    /**
+     * The last step of a pass: on first lock, or after a pairing window, the devices paired now
+     * become the safe list. It runs after pairing is locked again and Settings is closed, so
+     * nothing can be paired between taking the list and locking the door.
+     */
+    private fun takeSafeList(policy: Policy, state: KeeperState, report: Report) {
+        if (policy.radios.bluetooth != BluetoothMode.SAFE_LIST || pairingBluetooth(policy, state)) return
+        if (!BluetoothGuard.hasRadio(ctx) || !BluetoothGuard.canUse(ctx)) return
+        if (state.safeDevices != null && !state.safeListPending) return
+        if (!BluetoothGuard.isOn(ctx)) {
+            // The list is read when Bluetooth comes on: switching it on starts another pass.
+            return report.warn("Radios", "Bluetooth safe list", "Made once Bluetooth is on, from the devices paired then.")
+        }
+        val paired = BluetoothGuard.paired(ctx) ?: return
+        state.safeDevices = paired
+        state.safeListPending = false
+        report.ok("Radios", "Bluetooth safe list", paired.joinToString { it.name }.ifEmpty { "No devices paired" })
+    }
+
+    private fun reportUsb(policy: Policy, state: KeeperState, report: Report) {
+        val active = dpm.getUserRestrictions(admin)
+        val transferBlocked = active.getBoolean("no_usb_file_transfer", false)
+        val drivesBlocked = active.getBoolean("no_physical_media", false)
+        when {
+            usbTransferOpen(policy, state) ->
+                report.warn("USB", "File transfer", "Open until ${time(state.openUntil(Window.USB_TRANSFER))}: a PC can copy files, USB drives mount.")
+            policy.usb.fileTransfer && policy.usb.drives -> report.ok("USB", "File transfer", "Allowed by policy")
+            else -> {
+                val wanted = (!policy.usb.fileTransfer && !transferBlocked) || (!policy.usb.drives && !drivesBlocked)
+                if (wanted) {
+                    report.fail("USB", "File transfer", "Should be blocked but Android did not accept the restriction.")
+                } else {
+                    report.ok(
+                        "USB", "File transfer",
+                        when {
+                            !policy.usb.fileTransfer && !policy.usb.drives ->
+                                "Charging and headphones only: no file transfer, no USB drives or memory cards."
+                            !policy.usb.fileTransfer -> "No file transfer to a PC."
+                            else -> "USB drives and memory cards do not mount."
+                        } + " Admin can open it for a short time.",
+                    )
+                }
+            }
+        }
     }
 
     private fun applyLocation(policy: Policy, report: Report) {
@@ -272,10 +405,27 @@ class Enforcer(context: Context) {
         if (state.allowDebugging) wanted -= "no_debugging_features"
         wanted += TETHERING_KEYS
         wanted += LOCATION_KEYS
-        if (!policy.radios.wifi && !wifiTesting(policy, state)) wanted += WIFI_KEYS
-        if (!policy.radios.bluetooth) wanted += BLUETOOTH_KEYS
+        when (policy.radios.wifi) {
+            WifiMode.OFF -> if (!wifiTesting(policy, state)) wanted += WIFI_KEYS
+            // Saved networks keep working; adding or changing one is locked except while joining from Admin.
+            WifiMode.SAVED -> wanted += if (joiningWifi(policy, state)) listOf("no_wifi_direct") else WIFI_KEYS
+            WifiMode.ALLOWED -> Unit
+        }
+        when (policy.radios.bluetooth) {
+            BluetoothMode.OFF -> wanted += BLUETOOTH_KEYS
+            BluetoothMode.SAFE_LIST -> {
+                wanted += "no_bluetooth_sharing"
+                if (!pairingBluetooth(policy, state)) wanted += "no_config_bluetooth"
+                if (safeListOff(policy, state)) wanted += "no_bluetooth"
+            }
+            BluetoothMode.ALLOWED -> Unit
+        }
         if (!policy.radios.nfc) wanted += NFC_KEYS
         if (!state.allowInstalls) wanted += INSTALL_KEYS
+        if (!usbTransferOpen(policy, state)) {
+            if (!policy.usb.fileTransfer) wanted += "no_usb_file_transfer"
+            if (!policy.usb.drives) wanted += "no_physical_media"
+        }
         return wanted
     }
 
@@ -289,6 +439,7 @@ class Enforcer(context: Context) {
             addAll(BLUETOOTH_KEYS)
             addAll(NFC_KEYS)
             addAll(INSTALL_KEYS)
+            addAll(USB_KEYS)
         }
 
     private fun applyRestrictions(policy: Policy, state: KeeperState, report: Report) {
@@ -312,15 +463,16 @@ class Enforcer(context: Context) {
         report.ok("Restrictions", "Active", "$active of ${wanted.size}")
         unsupported.forEach { report.warn("Restrictions", it, "Not supported on Android ${Build.VERSION.RELEASE}") }
         if (policy.debugMode) report.warn("Restrictions", "Debug mode", "USB debugging and factory reset stay available while testing.")
-        if (state.allowInstalls) report.warn("Restrictions", "Installs", "Allowed from Admin. Turn this off when done.")
-        if (state.allowDebugging && !policy.debugMode) {
+        if (state.allowInstalls) report.warn("Restrictions", "Installs", "Allowed from Admin until ${time(state.openUntil(Window.INSTALLS))}.")
+        if (debuggingOpen(policy, state)) {
             // Lifting the restriction does not switch USB debugging back on by itself.
             runCatching { dpm.setGlobalSetting(admin, Settings.Global.ADB_ENABLED, "1") }
             val on = Settings.Global.getInt(ctx.contentResolver, Settings.Global.ADB_ENABLED, 0) == 1
+            val until = time(state.openUntil(Window.USB_DEBUGGING))
             report.warn(
                 "Restrictions", "USB debugging",
-                if (on) "On from Admin. Turn this off when done."
-                else "Allowed from Admin, but still off. Android Settings is open while this switch is on: turn on USB debugging in Developer options.",
+                if (on) "On from Admin until $until."
+                else "Allowed from Admin until $until, but still off. Admin opens Developer options: turn on USB debugging there.",
             )
         }
     }
@@ -496,7 +648,15 @@ class Enforcer(context: Context) {
             report.warn("Kiosk mode", "Off by policy")
             return
         }
-        val maintenance = state.allowDebugging && !policy.debugMode
+        // Android Settings may open only inside a maintenance window that needs it: USB debugging,
+        // USB file transfer (choosing "File transfer"), joining Wi-Fi, pairing Bluetooth.
+        val settingsWindows = listOfNotNull(
+            "USB debugging".takeIf { debuggingOpen(policy, state) },
+            "USB file transfer".takeIf { usbTransferOpen(policy, state) },
+            "joining Wi-Fi".takeIf { joiningWifi(policy, state) },
+            "pairing Bluetooth".takeIf { pairingBluetooth(policy, state) },
+        )
+        val maintenance = settingsWindows.isNotEmpty()
         val packages = LinkedHashSet<String>().apply {
             add(self)
             apps.forEach { app ->
@@ -504,8 +664,9 @@ class Enforcer(context: Context) {
                 addAll(app.support)
             }
             addAll(policy.lockTaskExtras.filter { isInstalled(it) })
-            // While the USB debugging switch is on, Settings opens so Developer options can be reached.
             if (maintenance) add("com.android.settings")
+            if (joiningWifi(policy, state)) addAll(policy.maintenance.wifiJoinHelpers.filter { isInstalled(it) })
+            if (usbTransferOpen(policy, state)) addAll(policy.maintenance.usbTransferHelpers.filter { isInstalled(it) })
         }
         dpm.setLockTaskPackages(admin, packages.toTypedArray())
         // Status bar info, notifications (quick settings stay off), home and recents buttons, the
@@ -522,16 +683,19 @@ class Enforcer(context: Context) {
                 DevicePolicyManager.LOCK_TASK_FEATURE_BLOCK_ACTIVITY_START_IN_TASK,
         )
         report.ok("Kiosk mode", "On", "${packages.size} packages may open")
-        if (maintenance) report.warn("Kiosk mode", "Android Settings", "Open while USB debugging is allowed from Admin.")
+        if (maintenance) report.warn("Kiosk mode", "Android Settings", "May open while " + settingsWindows.joinToString(" and ") + " is open from Admin.")
     }
 
     // --------------------------------------------------------------- firewall
 
-    private fun applyFirewall(apps: List<ResolvedApp>, state: KeeperState, report: Report) {
+    private fun applyFirewall(policy: Policy, apps: List<ResolvedApp>, state: KeeperState, report: Report) {
         val internet = apps.filter { it.rule.internet }.mapNotNull { it.pkg }.toMutableSet()
         if (state.mapsOnline) {
             apps.firstOrNull { it.rule.role == "maps" }?.pkg?.let { internet += it }
         }
+        // Cafe and hotel Wi-Fi often needs a sign-in page first; it may go online while joining.
+        val signIn = if (joiningWifi(policy, state)) policy.maintenance.wifiJoinHelpers.filter { isInstalled(it) } else emptyList()
+        internet += signIn
         FirewallConfig.save(ctx, internet)
         dpm.setAlwaysOnVpnPackage(admin, self, true, internet)
         FirewallVpnService.reload(ctx)
@@ -539,7 +703,8 @@ class Enforcer(context: Context) {
             "Firewall", "Always on, lockdown",
             if (internet.isEmpty()) "No app has internet" else "Internet only for: " + internet.joinToString(),
         )
-        if (state.mapsOnline) report.warn("Firewall", "Maps online", "Maps can download offline areas. Turn this off in Admin when done.")
+        if (state.mapsOnline) report.warn("Firewall", "Maps online", "Maps can download offline areas until ${time(state.openUntil(Window.MAPS_ONLINE))}.")
+        if (signIn.isNotEmpty()) report.warn("Firewall", "Wi-Fi sign-in page", "May go online until ${time(state.openUntil(Window.JOIN_WIFI))}.")
     }
 
     // ------------------------------------------------------ lock screen, updates
@@ -605,6 +770,8 @@ class Enforcer(context: Context) {
             ?.substringBefore('/')
             ?.takeIf { it.isNotBlank() }
 
+    private fun time(ms: Long): String = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(ms))
+
     private inline fun step(report: Report, area: String, block: () -> Unit) {
         try {
             block()
@@ -621,5 +788,7 @@ class Enforcer(context: Context) {
         val NFC_KEYS = listOf("no_near_field_communication_radio", "no_outgoing_beam")
         val INSTALL_KEYS = listOf("no_install_apps", "no_install_unknown_sources", "no_install_unknown_sources_globally")
         val LOCATION_KEYS = listOf("no_config_location")
+        // Charging and USB-C headphones keep working; only files are blocked.
+        val USB_KEYS = listOf("no_usb_file_transfer", "no_physical_media")
     }
 }

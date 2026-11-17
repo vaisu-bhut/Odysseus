@@ -25,10 +25,21 @@ OS. It uses Android's built-in "device owner" mode, the same mode companies use 
 | Keeper Settings | No | Volume, brightness, screen timeout |
 
 Everything else is hidden, has no internet, and has no camera, microphone, location or other sensors.
-Wi-Fi, Bluetooth, hotspot and tethering are off. NFC is left on (set `"nfc": false` under `radios`
-to force it off); payment apps stay hidden unless you add one under `apps`. Assistants and AI
-(Google app, Gemini, Bixby, Circle to Search, Galaxy AI services), payments, stores, browsers,
-Gallery, Quick Share, Secure Folder, DeX and Modes & Routines are hidden.
+Assistants and AI (Google app, Gemini, Bixby, Circle to Search, Galaxy AI services), payments,
+stores, browsers, Gallery, Quick Share, Secure Folder, DeX and Modes & Routines are hidden.
+
+Radios and the cable (each can be changed in `policy.json`):
+
+| | Locked phone | Opened from Admin (PIN), closes by itself |
+|---|---|---|
+| Wi-Fi | On, saved networks only. Only the two internet apps get through, on any network | **Join a Wi-Fi network** (10 min): Wi-Fi settings, and a cafe or hotel sign-in page |
+| Bluetooth | On, for the safe list only. Anything else that connects or pairs switches Bluetooth off, and Admin shows which device it was | **Pair a Bluetooth device** (10 min): what is paired when it closes becomes the safe list |
+| USB | Charging and USB-C headphones. No file transfer, no USB drives or memory cards | **USB file transfer** (15 min) |
+| NFC | On; payment apps stay hidden | |
+| Hotspot, tethering | Off | |
+
+`"wifi": false` and `"bluetooth": false` turn them off and lock them off instead. More on what can
+and cannot get in: [../docs/s23-fe-risks-and-security.md](../docs/s23-fe-risks-and-security.md).
 
 ## How it stays locked
 
@@ -49,8 +60,14 @@ arrive in future Android versions are blocked without changes.
    permissions listed for it. Every other app and service loses camera, microphone, location and the
    other sensors, except for the few system parts that emergency calls and Maps' GPS depend on.
 5. **Restrictions.** No installs, no uninstalls, no new accounts or users, no VPN or Private DNS
-   changes, no date changes, no assistant screen reading, no autofill, no overlays, and more. Out of
-   debug mode: no USB debugging, no factory reset from Settings, no safe mode.
+   changes, no date changes, no assistant screen reading, no autofill, no overlays, no file
+   transfer over USB, and more. Out of debug mode: no USB debugging, no factory reset from Settings,
+   no safe mode.
+6. **Admin windows.** Every Admin switch (installs, Maps online, permission prompts, USB debugging,
+   USB file transfer, joining Wi-Fi, pairing Bluetooth) opens one thing for a set number of minutes
+   (`maintenance.minutes` in `policy.json`) and closes by itself: an exact alarm re-applies the
+   policy on the minute, and so does the home screen if it shows after the time is up. Android
+   Settings can open only inside the windows that need it.
 
 Every pass writes a report: what was applied, what this Android version does not support, and what
 failed. Open it from Admin.
@@ -135,6 +152,14 @@ Then check by hand what a script cannot:
 - [ ] Install the Notifications or Notes app with **Allow app installs** on: it appears, is online,
       and installs are blocked again once the switch is off.
 - [ ] Long-press the power button: Bixby or Gemini does not open.
+- [ ] Wi-Fi: the saved network connects; a new one can only be added inside **Join a Wi-Fi network**;
+      a cafe sign-in page opens during that window.
+- [ ] Bluetooth: earbuds paired inside **Pair a Bluetooth device** reconnect after the window closes
+      and appear on Admin's safe list. A phone or speaker that is not on the list cannot pair; if it
+      does connect, Bluetooth switches off and Admin names it.
+- [ ] USB: plugged into a PC, the phone only charges and the PC sees no files. USB-C headphones
+      play. Inside **USB file transfer**, the PC can copy music.
+- [ ] Each Admin window closes by itself at the time it shows.
 - [ ] Restart the phone: everything is still locked.
 - [ ] Admin report shows no FAIL lines. WARN lines say what this Android version cannot do.
 - [ ] **Remove lockdown** in Admin brings the phone back to normal.
@@ -181,6 +206,34 @@ Fixed after the review (each confirmed on the emulators where it could be):
 - The home clock refreshes the moment the screen wakes.
 - The PIN check no longer freezes the screen.
 - A debug-only adb command removes the lockdown if the Admin PIN is forgotten (see Undo).
+
+16 Nov 2026, Wi-Fi saved networks, Bluetooth safe list, USB lock and self-closing Admin windows:
+
+| Emulator | `verify-lockdown.ps1` | Also checked |
+|---|---|---|
+| Android 16 (API 36) | 48 passed, 0 failed | Installs, Join Wi-Fi and Pair Bluetooth windows each closed on the minute by the exact alarm; Wi-Fi settings, the sign-in page and the firewall opening only inside their window; Settings shut when its window closed; updating from the 15 Nov build dropped the old "installs allowed" switch. **Real Bluetooth test:** the Android 13 emulator tried to pair with this locked one; Keeper caught the connection, switched Bluetooth off and named the device, and **Turn Bluetooth back on** restored it |
+| Android 13 (API 33) | 47 passed, 0 failed | Same update path; the adb test command below switched Bluetooth off and Admin named the device |
+
+Fixed after an independent review of these changes:
+- Keeper never heard "device connected" or "paired": those come from the Bluetooth app, and its
+  receiver did not accept broadcasts from other apps. Now it does (they are protected broadcasts that
+  no app can fake); proven by the two-emulator test above.
+- Settings opened from Admin ran inside Keeper's own screen stack, so it could outlive its window.
+  It now opens on its own and is shut when the window closes.
+- After **Turn Bluetooth back on**, an unknown paired device was trusted again. Paired devices are now
+  checked the moment Bluetooth comes on.
+- The closing pass now locks pairing and shuts Settings and extra internet access first, and takes
+  the safe list last.
+- Each pass no longer lifts the Wi-Fi and Bluetooth locks for a moment; it touches them only to
+  switch a radio on.
+- The check script compares paired devices with the safe list, uses the phone's clock, and lets Maps
+  through the firewall check only while its window is open.
+- Admin keeps showing what **Remove lockdown** did.
+
+To try the safe list without a second Bluetooth device (debug mode only):
+```
+adb shell am broadcast -a com.rajadi.lockdown.action.TEST_UNKNOWN_BLUETOOTH -n com.rajadi.lockdown/.receivers.DebugRemoveReceiver
+```
 
 On Android 13 the report lists five restrictions as not supported (`no_add_private_profile`,
 `no_assist_content`, `no_grant_admin`, `disallow_config_default_apps`, `no_ultra_wideband_radio`).

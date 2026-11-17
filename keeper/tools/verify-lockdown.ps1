@@ -57,6 +57,13 @@ $fails = @($report.lines | Where-Object { $_.status -eq 'FAIL' })
 Check 'Report has no FAIL lines' ($fails.Count -eq 0) (($fails | ForEach-Object { "$($_.area): $($_.item) $($_.detail)" }) -join '; ')
 $report.lines | Where-Object { $_.status -eq 'WARN' } | ForEach-Object { Info ("Report warning: $($_.area): $($_.item)  $($_.detail)") }
 
+# Admin's maintenance windows that are open right now (each closes by itself), by the phone's clock.
+$open = @{}
+$nowMs = [long]((Sh 'date +%s').Trim()) * 1000
+foreach ($m in [regex]::Matches($prefs, '<long name="window_until_(\w+)" value="(\d+)"')) {
+    if ([long]$m.Groups[2].Value -gt $nowMs) { $open[$m.Groups[1].Value] = $true; Info "Admin window open right now: $($m.Groups[1].Value)" }
+}
+
 # Allowed packages, as Keeper resolved them on this phone.
 $allowed = @{}
 $internet = @()
@@ -103,10 +110,16 @@ function TopAfter([string]$cmd) {
     $top = if ($t -match 'topResumedActivity=ActivityRecord\{\S+ \S+ ([^/ ]+)/') { $Matches[1] } else { '?' }
     [pscustomobject]@{ Output = $o; Top = $top }
 }
-$r = TopAfter 'am start -a android.settings.SETTINGS'
-Check 'Android Settings cannot open' ($r.Top -ne 'com.android.settings') "top app: $($r.Top)"
-$r = TopAfter 'am start -a android.settings.WIFI_SETTINGS'
-Check 'Wi-Fi settings cannot open' ($r.Top -ne 'com.android.settings') "top app: $($r.Top)"
+if ($open['usbDebugging'] -or $open['usbTransfer'] -or $open['joinWifi'] -or $open['pairBluetooth']) {
+    Info 'An Admin window that opens Android Settings is open right now; Settings checks skipped.'
+} else {
+    $r = TopAfter 'am start -a android.settings.SETTINGS'
+    Check 'Android Settings cannot open' ($r.Top -ne 'com.android.settings') "top app: $($r.Top)"
+    $r = TopAfter 'am start -a android.settings.WIFI_SETTINGS'
+    Check 'Wi-Fi settings cannot open' ($r.Top -ne 'com.android.settings') "top app: $($r.Top)"
+    $r = TopAfter 'am start -a android.settings.BLUETOOTH_SETTINGS'
+    Check 'Bluetooth settings cannot open' ($r.Top -ne 'com.android.settings') "top app: $($r.Top)"
+}
 $r = TopAfter 'am start -a android.intent.action.VIEW -d https://www.youtube.com'
 Check 'Web links have nothing to open' ($r.Top -eq $Keeper) "top app: $($r.Top)"
 foreach ($a in 'android.intent.action.ASSIST', 'android.intent.action.VOICE_COMMAND', 'android.intent.action.WEB_SEARCH', 'android.intent.action.VOICE_ASSIST') {
@@ -124,30 +137,96 @@ Check 'Firewall is in lockdown mode' ($vpnLock -eq '1') "always_on_vpn_lockdown=
 $allowList = @(if ($vpnAllow -and $vpnAllow -ne 'null') { $vpnAllow -split ',' } else { @() }) | Where-Object { $_ } | Sort-Object
 $wantList = @($internet) | Sort-Object
 $mapsPkg = $allowed['Maps']
-$extraAllow = @($allowList | Where-Object { $_ -notin $wantList -and $_ -ne $mapsPkg })
+# Maps, and the Wi-Fi sign-in page, may be through only while their Admin window is open.
+$mayAlso = @()
+if ($open['mapsOnline']) { $mayAlso += $mapsPkg }
+if ($open['joinWifi']) { $mayAlso += 'com.google.android.captiveportallogin', 'com.android.captiveportallogin' }
+$extraAllow = @($allowList | Where-Object { $_ -notin $wantList -and $_ -notin $mayAlso })
 $missingAllow = @($wantList | Where-Object { $_ -notin $allowList })
 $okAllow = ($extraAllow.Count -eq 0 -and $missingAllow.Count -eq 0)
 Check 'Only the internet apps bypass the firewall' $okAllow ("allowlist: [" + ($allowList -join ', ') + "]  expected: [" + ($wantList -join ', ') + "]")
-if ($allowList -contains $mapsPkg) { Info 'Maps is online right now (Admin switch). Turn it off when done.' }
+if ($allowList -contains $mapsPkg) { Info 'Maps is online right now (Admin window).' }
 
 # ------------------------------------------------------------------ restrictions
-$users = Sh 'dumpsys user'
-$must = @('no_install_apps', 'no_uninstall_apps', 'no_add_user', 'no_modify_accounts', 'no_config_vpn',
+# Only the "Effective restrictions" of the main user count. (The same names also appear in
+# Android's lists of defaults for other kinds of users, which say nothing about this phone.)
+$effective = @()
+$inBlock = $false
+foreach ($line in (Adb shell dumpsys user)) {
+    if ($line -match '^(\s*)Effective restrictions:') { $inBlock = $true; $indent = $Matches[1].Length; continue }
+    if ($inBlock) {
+        if ($line -match '^(\s*)(\S+)\s*$' -and $Matches[1].Length -gt $indent) { $effective += $Matches[2] }
+        else { break }
+    }
+}
+Info ("Active restrictions: " + $effective.Count)
+function Restricted([string]$k) { $effective -contains $k }
+
+$must =@('no_install_apps', 'no_uninstall_apps', 'no_add_user', 'no_modify_accounts', 'no_config_vpn',
     'disallow_config_private_dns', 'no_config_tethering', 'no_config_location', 'no_config_date_time',
     'no_assist_content', 'no_content_capture', 'no_create_windows')
 foreach ($k in $must) {
-    if ($k -eq 'no_install_apps' -and $prefs -match 'name="allow_installs" value="true"') { Info 'Installs are allowed right now (Admin switch).'; continue }
+    if ($k -eq 'no_install_apps' -and $open['installs']) { Check 'Installs open from Admin (no_install_apps lifted)' (-not (Restricted $k)); continue }
     if ($k -eq 'no_assist_content' -and $sdk -lt 35) { continue }
-    Check "Restriction on: $k" ($users -match "\b$k\b")
+    Check "Restriction on: $k" (Restricted $k)
 }
 
 # ------------------------------------------------------------------ radios
-$wifiTesting = $prefs -match 'name="allow_wifi" value="true"'
+function RadioLine([string]$item) { @($report.lines | Where-Object { $_.area -eq 'Radios' -and $_.item -eq $item }) | Select-Object -First 1 }
+$wifiLine = RadioLine 'Wi-Fi'
 $wifiOn = (Sh 'settings get global wifi_on').Trim()
-if ($wifiTesting) { Info "Wi-Fi for testing is on (Admin switch). wifi_on=$wifiOn" }
+if ($wifiLine.detail -match '^On for testing') { Info "Wi-Fi for testing is on (Admin switch). wifi_on=$wifiOn" }
+elseif ($wifiLine.detail -match '^Saved networks only') {
+    Check 'Wi-Fi is on, for saved networks' ($wifiOn -ne '0') "wifi_on=$wifiOn"
+    if ($open['joinWifi']) { Check 'Joining Wi-Fi from Admin: adding networks allowed' (-not (Restricted 'no_add_wifi_config')) }
+    else {
+        foreach ($k in 'no_config_wifi', 'no_add_wifi_config', 'no_change_wifi_state') { Check "Wi-Fi networks locked: $k" (Restricted $k) }
+    }
+    Check 'Wi-Fi Direct off' (Restricted 'no_wifi_direct')
+}
 else { Check 'Wi-Fi is off' ($wifiOn -eq '0') "wifi_on=$wifiOn" }
+
+$btLine = RadioLine 'Bluetooth'
 $bt = Sh 'dumpsys bluetooth_manager'
-Check 'Bluetooth is off' ($bt -match 'state:\s*OFF' -or $bt -match 'enabled:\s*false')
+# The adapter's own state is the first "state:" line of the dump (profiles have their own further down).
+$btState = if ($bt -cmatch '(?m)^\s*state:\s*(\S+)') { $Matches[1] } else { '?' }
+$btOn = $btState -ceq 'ON'
+if ($btLine.detail -match '^(Safe devices only|Pairing open)') {
+    Check 'Bluetooth is on, for safe devices' $btOn "state=$btState"
+    Check 'Bluetooth file sharing off' (Restricted 'no_bluetooth_sharing')
+    if ($open['pairBluetooth']) { Check 'Pairing open from Admin: Bluetooth settings allowed' (-not (Restricted 'no_config_bluetooth')) }
+    else {
+        Check 'Bluetooth pairing locked' (Restricted 'no_config_bluetooth')
+        # Every paired device must be on Keeper's safe list (addresses may be partly hidden in the
+        # dump, so the last two bytes are compared).
+        $safeTails = @()
+        if ($prefs -match '<string name="bt_safe_devices">([^<]*)</string>') {
+            $safeJson = [System.Net.WebUtility]::HtmlDecode($Matches[1]) | ConvertFrom-Json
+            $safeTails = @($safeJson.PSObject.Properties.Name | Where-Object { $_.Length -eq 17 } | ForEach-Object { $_.ToUpper().Substring(12) })
+        }
+        $bondedTails = @()
+        $inBonded = $false
+        foreach ($line in ($bt -split "`n")) {
+            if ($line -match '^\s*Bonded devices:') { $inBonded = $true; continue }
+            if ($inBonded) {
+                if ($line -match '((?:[0-9A-FX]{2}:){4}[0-9A-F]{2}:[0-9A-F]{2})') { $bondedTails += $Matches[1].ToUpper().Substring(12) }
+                elseif ($line -notmatch '^\s+\S') { $inBonded = $false }
+            }
+        }
+        $strangers = @($bondedTails | Where-Object { $_ -notin $safeTails })
+        Check 'Every paired Bluetooth device is on the safe list' ($strangers.Count -eq 0) ("paired: $($bondedTails.Count), on the list: $($safeTails.Count)" + $(if ($strangers.Count) { ", not on it: ..." + ($strangers -join ', ...') } else { '' }))
+    }
+    Info "Bluetooth: $($btLine.detail)"
+}
+elseif ($btLine.status -eq 'FAIL') { Check 'Bluetooth held off after an unknown device' ((-not $btOn) -and (Restricted 'no_bluetooth')) $btLine.detail }
+elseif ($btLine.detail -eq 'Allowed by policy') { Info 'Bluetooth is left as the phone has it (policy).' }
+else { Check 'Bluetooth is off' (-not $btOn) }
+
+# USB: charging and headphones only, unless Admin opened file transfer for a while.
+$usbLine = @($report.lines | Where-Object { $_.area -eq 'USB' }) | Select-Object -First 1
+if ($open['usbTransfer']) { Check 'USB file transfer open from Admin' (-not (Restricted 'no_usb_file_transfer')) }
+elseif ($usbLine.detail -match 'no file transfer|No file transfer') { Check 'USB file transfer blocked' (Restricted 'no_usb_file_transfer') }
+if (-not $open['usbTransfer'] -and $usbLine.detail -match 'no USB drives|do not mount') { Check 'USB drives and memory cards blocked' (Restricted 'no_physical_media') }
 # Location must really be on, not just allowed: Maps needs a GPS fix.
 $locMode = (Sh 'settings get secure location_mode').Trim()
 $locLine = @($report.lines | Where-Object { $_.area -eq 'Radios' -and $_.item -eq 'Location' }) | Select-Object -First 1

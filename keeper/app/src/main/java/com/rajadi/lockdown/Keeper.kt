@@ -6,6 +6,7 @@ import android.os.Looper
 import com.rajadi.lockdown.enforce.Enforcer
 import com.rajadi.lockdown.enforce.Report
 import com.rajadi.lockdown.policy.PolicyStore
+import com.rajadi.lockdown.receivers.WindowCloseReceiver
 import com.rajadi.lockdown.state.KeeperState
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -50,12 +51,16 @@ object Keeper {
 
     private fun applyNow(context: Context, reason: String): Report {
         val state = KeeperState(context)
+        val started = System.currentTimeMillis()
         val report = if (state.locked) {
             Enforcer(context).applyAll(PolicyStore.get(context), state)
         } else {
             Report().also { it.warn("Keeper", "Not locked", "Open Keeper and tap Lock this phone.") }
         }
         state.saveReport(report, reason)
+        // Maintenance windows: forget the ones this pass closed, and wake up for the next one.
+        state.forgetLapsedWindows(started)
+        WindowCloseReceiver.schedule(context, state)
         return report
     }
 }

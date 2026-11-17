@@ -9,12 +9,33 @@
   "lockTask": true,
   "grayscaleIcons": true,
 
-  "_radios": "true = allowed and left as the phone has it, false = forced off and locked. NFC is allowed; payment apps stay hidden unless added under apps.",
+  "_radios": "false = forced off and locked; true = left as the phone has it. wifi \"saved\" = on, for networks joined from Admin (PIN) only; nobody can add or change a network otherwise, and only the two internet apps get through on any network. bluetooth \"safe-list\" = on, for devices paired from Admin (PIN) only; pairing, file sharing and Bluetooth settings are locked, and if anything else connects Bluetooth switches off. NFC is allowed; payment apps stay hidden unless added under apps.",
   "radios": {
-    "wifi": false,
-    "bluetooth": false,
+    "wifi": "saved",
+    "bluetooth": "safe-list",
     "nfc": true,
     "location": true
+  },
+
+  "_usb": "The cable. Charging and USB-C headphones always work. fileTransfer false = a PC cannot copy files to or from the phone. drives false = USB sticks and memory cards do not mount. Admin's USB file transfer switch (PIN) opens both for a short time.",
+  "usb": {
+    "fileTransfer": false,
+    "drives": false
+  },
+
+  "_maintenance": "Admin switches (PIN) open one thing for a short time and close by themselves after these minutes. wifiJoinHelpers: the sign-in page of cafe and hotel Wi-Fi, which may open and go online while joining. usbTransferHelpers: the phone's 'allow access to phone data' prompt.",
+  "maintenance": {
+    "minutes": {
+      "installs": 15,
+      "mapsOnline": 60,
+      "setupPrompts": 15,
+      "usbDebugging": 30,
+      "usbTransfer": 15,
+      "joinWifi": 10,
+      "pairBluetooth": 10
+    },
+    "wifiJoinHelpers": ["com.google.android.captiveportallogin", "com.android.captiveportallogin"],
+    "usbTransferHelpers": ["com.samsung.android.MtpApplication"]
   },
 
   "apps": [

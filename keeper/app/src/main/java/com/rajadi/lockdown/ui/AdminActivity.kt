@@ -1,7 +1,9 @@
 package com.rajadi.lockdown.ui
 
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
@@ -14,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
@@ -31,6 +34,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -42,9 +46,13 @@ import com.rajadi.lockdown.enforce.Enforcer
 import com.rajadi.lockdown.enforce.Report
 import com.rajadi.lockdown.enforce.ReportLine
 import com.rajadi.lockdown.enforce.Status
+import com.rajadi.lockdown.policy.BluetoothMode
+import com.rajadi.lockdown.policy.Policy
 import com.rajadi.lockdown.policy.PolicyStore
+import com.rajadi.lockdown.policy.WifiMode
 import com.rajadi.lockdown.state.AdminPin
 import com.rajadi.lockdown.state.KeeperState
+import com.rajadi.lockdown.state.Window
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -74,7 +82,20 @@ class AdminActivity : ComponentActivity() {
         }
     }
 
+    // A pass finished elsewhere (a window closed by its alarm, a Bluetooth event): show it.
+    // After a removal the saved state is cleared; keep showing what the removal did.
+    private val onKeeperChanged: () -> Unit = {
+        KeeperState(this).lastReport()?.let { report = it }
+        stateVersion++
+    }
+
+    override fun onStart() {
+        super.onStart()
+        Keeper.addListener(onKeeperChanged)
+    }
+
     override fun onStop() {
+        Keeper.removeListener(onKeeperChanged)
         super.onStop()
         // Leaving Admin locks it again.
         if (!isChangingConfigurations) unlocked = false
@@ -113,25 +134,36 @@ class AdminActivity : ComponentActivity() {
                 }
             } else {
                 item {
-                    Toggle("Allow app installs", "For adding the Notifications and Notes apps. Turn off when done.", state.allowInstalls) {
-                        state.allowInstalls = it
-                        reapply("allow installs: $it")
-                    }
-                    Toggle("Let Maps go online", "So Maps can download or refresh offline areas. Turn off when done.", state.mapsOnline) {
-                        state.mapsOnline = it
-                        reapply("maps online: $it")
-                    }
-                    Toggle("Allow permission prompts", "For permissions Android will not let Keeper grant itself. Turn off when done.", state.setupPrompts) {
-                        state.setupPrompts = it
-                        reapply("permission prompts: $it")
-                    }
+                    Text(
+                        "Each switch opens one thing for a short time and closes by itself.",
+                        color = KeeperColors.dim,
+                        fontSize = 13.sp,
+                    )
+                    WindowToggle(state, policy, Window.INSTALLS, "Allow app installs", "For adding the Notifications and Notes apps.")
+                    WindowToggle(state, policy, Window.MAPS_ONLINE, "Let Maps go online", "So Maps can download or refresh offline areas.")
+                    WindowToggle(state, policy, Window.SETUP_PROMPTS, "Allow permission prompts", "For permissions Android will not let Keeper grant itself.")
                     if (!policy.debugMode) {
-                        Toggle("Allow USB debugging", "Lets your PC update Keeper over USB. Turn off when done.", state.allowDebugging) {
-                            state.allowDebugging = it
-                            reapply("usb debugging: $it")
-                        }
+                        WindowToggle(state, policy, Window.USB_DEBUGGING, "Allow USB debugging", "Lets your PC update Keeper over USB.")
                     }
-                    if (policy.debugMode) {
+                    if (!policy.usb.fileTransfer || !policy.usb.drives) {
+                        WindowToggle(
+                            state, policy, Window.USB_TRANSFER, "USB file transfer",
+                            "Lets a PC copy music and photos over the cable. Connect it, tap the USB notification and pick File transfer.",
+                        )
+                    }
+                    if (policy.radios.wifi == WifiMode.SAVED) {
+                        WindowToggle(
+                            state, policy, Window.JOIN_WIFI, "Join a Wi-Fi network",
+                            "Opens Wi-Fi settings; a cafe or hotel sign-in page can open too. Apps stay firewalled.",
+                        )
+                    }
+                    if (policy.radios.bluetooth == BluetoothMode.SAFE_LIST) {
+                        WindowToggle(
+                            state, policy, Window.PAIR_BLUETOOTH, "Pair a Bluetooth device",
+                            "Opens Bluetooth settings. What is paired when this closes becomes the safe list, so unpair anything you do not know.",
+                        )
+                    }
+                    if (policy.debugMode && policy.radios.wifi == WifiMode.OFF) {
                         Toggle("Wi-Fi for testing", "Uses Wi-Fi networks saved before locking. Apps stay firewalled. For phones without working mobile data.", state.allowWifi) {
                             state.allowWifi = it
                             reapply("wifi for testing: $it")
@@ -173,6 +205,9 @@ class AdminActivity : ComponentActivity() {
                     }
                     Spacer(Modifier.height(20.dp))
                 }
+                if (policy.radios.bluetooth == BluetoothMode.SAFE_LIST) {
+                    item { BluetoothSection(state) }
+                }
             }
 
             val current = report
@@ -191,20 +226,100 @@ class AdminActivity : ComponentActivity() {
                 Spacer(Modifier.height(8.dp))
             }
             if (current != null) {
-                // Problems first, then everything else.
-                val sorted = current.lines.sortedBy { if (it.status == Status.OK) 1 else 0 }
+                // Failures first, then warnings, then everything else.
+                val sorted = current.lines.sortedBy {
+                    when (it.status) {
+                        Status.FAIL -> 0
+                        Status.WARN -> 1
+                        Status.OK -> 2
+                    }
+                }
                 items(sorted) { line -> ReportRow(line) }
             }
         }
     }
 
-    private fun reapply(reason: String) {
+    /** A maintenance-window switch: shows until when it is open, and opens the Settings page it is for. */
+    @Composable
+    private fun WindowToggle(state: KeeperState, policy: Policy, window: Window, title: String, detail: String) {
+        val until = state.openUntil(window)
+        val minutes = policy.maintenance.minutesFor(window.key, window.defaultMinutes)
+        Toggle(
+            title,
+            if (until > 0) "On until ${timeText(until)}. $detail" else "$detail Closes by itself after $minutes min.",
+            until > 0,
+        ) { on ->
+            if (on) {
+                state.open(window, minutes)
+                // Pairing needs Bluetooth on, even if it was switched off because of an unknown device.
+                if (window == Window.PAIR_BLUETOOTH) state.bluetoothBlocked = ""
+            } else {
+                state.close(window)
+            }
+            reapply("${window.key}: " + if (on) "open for $minutes min" else "closed") {
+                if (on) openSettingsFor(window)
+            }
+        }
+    }
+
+    @Composable
+    private fun BluetoothSection(state: KeeperState) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Bluetooth safe list", color = KeeperColors.ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+            val safe = state.safeDevices
+            when {
+                safe == null -> Text("Made when Bluetooth first comes on, from the devices paired then.", color = KeeperColors.dim, fontSize = 14.sp)
+                safe.isEmpty() -> Text("No devices yet. Use Pair a Bluetooth device.", color = KeeperColors.dim, fontSize = 14.sp)
+                else -> safe.forEach { Text("${it.name}  ·  ${it.address}", color = KeeperColors.ink, fontSize = 15.sp) }
+            }
+            if (state.bluetoothBlocked.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Text("Bluetooth is off: ${state.bluetoothBlocked}.", color = KeeperColors.warn, fontSize = 14.sp)
+                Text(
+                    "If you do not know that device, open Pair a Bluetooth device and unpair it there instead.",
+                    color = KeeperColors.dim,
+                    fontSize = 13.sp,
+                )
+                OutlinedButton(
+                    onClick = {
+                        state.bluetoothBlocked = ""
+                        reapply("Bluetooth turned back on from Admin")
+                    },
+                    enabled = !working,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                ) { Text("Turn Bluetooth back on") }
+            }
+            Spacer(Modifier.height(20.dp))
+        }
+    }
+
+    private fun openSettingsFor(window: Window) {
+        val action = when (window) {
+            Window.JOIN_WIFI -> Settings.ACTION_WIFI_SETTINGS
+            Window.PAIR_BLUETOOTH -> Settings.ACTION_BLUETOOTH_SETTINGS
+            // Only when Android did not switch debugging on by itself.
+            Window.USB_DEBUGGING ->
+                Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS.takeIf {
+                    Settings.Global.getInt(contentResolver, Settings.Global.ADB_ENABLED, 0) == 0
+                }
+            else -> null
+        } ?: return
+        // In its own task: when the window closes and Settings leaves the kiosk list, Android ends
+        // that whole task. Opened inside Keeper's task, the page could stay on screen.
+        runCatching { startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    }
+
+    private fun timeText(ms: Long): String = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(ms))
+
+    private fun reapply(reason: String, then: (() -> Unit)? = null) {
         working = true
         stateVersion++
         Keeper.applyAsync(this, reason) {
             report = it
             working = false
             stateVersion++
+            then?.invoke()
         }
     }
 
@@ -221,13 +336,20 @@ class AdminActivity : ComponentActivity() {
 
 @Composable
 private fun Toggle(title: String, detail: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+    // The whole row is the switch, so the text can be tapped too.
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onChange)
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Column(Modifier.weight(1f)) {
             Text(title, color = KeeperColors.ink, fontSize = 17.sp)
             Text(detail, color = KeeperColors.dim, fontSize = 13.sp)
         }
         Spacer(Modifier.width(12.dp))
-        Switch(checked = checked, onCheckedChange = onChange)
+        Switch(checked = checked, onCheckedChange = null)
     }
     HorizontalDivider(color = KeeperColors.line)
 }

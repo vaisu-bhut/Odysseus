@@ -143,8 +143,12 @@ class HomeActivity : ComponentActivity() {
                     }
                     .distinctBy { it.pkg }
                 startKioskIfAllowed()
-                // A light safety net: re-check the whole phone at most every six hours.
-                if (System.currentTimeMillis() - state.lastApplyAt > SIX_HOURS) Keeper.applyAsync(this, "periodic check")
+                // A light safety net: re-check the whole phone at most every six hours, and at once
+                // when an Admin maintenance window is past its time (in case its alarm was late).
+                when {
+                    state.hasLapsedWindow() -> Keeper.applyAsync(this, "maintenance window closed")
+                    System.currentTimeMillis() - state.lastApplyAt > SIX_HOURS -> Keeper.applyAsync(this, "periodic check")
+                }
             }
             else -> Unit
         }
