@@ -1,0 +1,291 @@
+{
+  "_about": "Keeper policy. Default deny: any app not listed under apps is hidden, has no internet, and loses camera, microphone, location and other sensors. Each app role lists package names in order of preference: Samsung first, then Google and plain Android names so the same policy works on the emulator.",
+  "version": 1,
+
+  "_debugMode": "true while testing: USB debugging stays on, factory reset stays possible, and Admin shows Remove lockdown. Set false for the real phone.",
+  "debugMode": true,
+
+  "_lockTask": "Kiosk mode. Only the apps below (and Keeper) can open at all. Quick settings stay disabled.",
+  "lockTask": true,
+  "grayscaleIcons": true,
+
+  "_radios": "true = allowed and left as the phone has it, false = forced off and locked. NFC is allowed; payment apps stay hidden unless added under apps.",
+  "radios": {
+    "wifi": false,
+    "bluetooth": false,
+    "nfc": true,
+    "location": true
+  },
+
+  "apps": [
+    {
+      "role": "phone",
+      "label": "Phone",
+      "packages": ["com.samsung.android.dialer", "com.google.android.dialer", "com.android.dialer"],
+      "find": ["default:dialer"],
+      "support": ["com.samsung.android.incallui", "com.android.server.telecom"],
+      "permissions": [
+        "android.permission.CALL_PHONE",
+        "android.permission.READ_PHONE_STATE",
+        "android.permission.READ_PHONE_NUMBERS",
+        "android.permission.ANSWER_PHONE_CALLS",
+        "android.permission.READ_CALL_LOG",
+        "android.permission.WRITE_CALL_LOG",
+        "android.permission.READ_CONTACTS",
+        "android.permission.WRITE_CONTACTS",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.POST_NOTIFICATIONS"
+      ]
+    },
+    {
+      "role": "messages",
+      "label": "Messages",
+      "packages": ["com.samsung.android.messaging", "com.google.android.apps.messaging", "com.android.messaging"],
+      "find": ["default:sms", "category:android.intent.category.APP_MESSAGING"],
+      "permissions": [
+        "android.permission.SEND_SMS",
+        "android.permission.RECEIVE_SMS",
+        "android.permission.READ_SMS",
+        "android.permission.RECEIVE_MMS",
+        "android.permission.RECEIVE_WAP_PUSH",
+        "android.permission.READ_PHONE_STATE",
+        "android.permission.READ_PHONE_NUMBERS",
+        "android.permission.READ_CONTACTS",
+        "android.permission.POST_NOTIFICATIONS"
+      ]
+    },
+    {
+      "role": "contacts",
+      "label": "Contacts",
+      "packages": ["com.samsung.android.app.contacts", "com.google.android.contacts", "com.android.contacts"],
+      "find": ["category:android.intent.category.APP_CONTACTS"],
+      "permissions": [
+        "android.permission.READ_CONTACTS",
+        "android.permission.WRITE_CONTACTS",
+        "android.permission.CALL_PHONE",
+        "android.permission.READ_PHONE_STATE"
+      ]
+    },
+    {
+      "role": "clock",
+      "label": "Clock",
+      "packages": ["com.sec.android.app.clockpackage", "com.google.android.deskclock", "com.android.deskclock"],
+      "find": ["action:android.intent.action.SHOW_ALARMS"],
+      "permissions": ["android.permission.POST_NOTIFICATIONS"]
+    },
+    {
+      "role": "calculator",
+      "label": "Calculator",
+      "packages": ["com.sec.android.app.popupcalculator", "com.google.android.calculator", "com.android.calculator2"],
+      "find": ["category:android.intent.category.APP_CALCULATOR"],
+      "permissions": []
+    },
+    {
+      "role": "maps",
+      "label": "Maps",
+      "packages": ["com.google.android.apps.maps"],
+      "find": ["category:android.intent.category.APP_MAPS"],
+      "permissions": [
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.POST_NOTIFICATIONS"
+      ]
+    },
+    {
+      "role": "music",
+      "label": "Music",
+      "packages": ["com.sec.android.app.music"],
+      "find": ["category:android.intent.category.APP_MUSIC"],
+      "permissions": ["android.permission.READ_MEDIA_AUDIO", "android.permission.POST_NOTIFICATIONS"]
+    },
+    {
+      "role": "camera",
+      "label": "Camera",
+      "packages": ["com.sec.android.app.camera", "com.android.camera2", "com.google.android.GoogleCamera"],
+      "find": ["action:android.media.action.STILL_IMAGE_CAMERA"],
+      "permissions": ["android.permission.CAMERA", "android.permission.READ_MEDIA_IMAGES"]
+    },
+    {
+      "role": "files",
+      "label": "My Files",
+      "packages": ["com.sec.android.app.myfiles", "com.google.android.apps.nbu.files", "com.google.android.documentsui", "com.android.documentsui"],
+      "find": ["category:android.intent.category.APP_FILES"],
+      "permissions": [
+        "android.permission.READ_MEDIA_AUDIO",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_MEDIA_VIDEO"
+      ]
+    },
+    {
+      "role": "notify",
+      "label": "Notifications",
+      "packages": ["com.rajadi.lockdown.notify"],
+      "permissions": ["android.permission.POST_NOTIFICATIONS"],
+      "internet": true
+    },
+    {
+      "role": "notes",
+      "label": "Notes",
+      "packages": ["com.rajadi.lockdown.notes"],
+      "permissions": ["android.permission.RECORD_AUDIO", "android.permission.POST_NOTIFICATIONS"],
+      "internet": true
+    }
+  ],
+
+  "_keepEnabled": "System parts the phone needs. They stay installed with no icon. They still have no internet and lose sensors unless listed under sensorExceptions.",
+  "keepEnabled": [
+    "com.android.settings",
+    "com.sec.android.app.launcher",
+    "com.google.android.apps.nexuslauncher",
+    "com.android.launcher3",
+    "com.google.android.gms",
+    "com.google.android.gsf",
+    "com.android.permissioncontroller",
+    "com.google.android.permissioncontroller",
+    "com.samsung.android.honeyboard",
+    "com.google.android.inputmethod.latin",
+    "com.android.phone",
+    "com.android.server.telecom",
+    "com.android.providers.telephony",
+    "com.android.providers.contacts",
+    "com.android.providers.media",
+    "com.android.providers.media.module",
+    "com.google.android.providers.media.module",
+    "com.android.documentsui",
+    "com.google.android.documentsui",
+    "com.android.emergency",
+    "com.samsung.android.emergency",
+    "com.android.cellbroadcastreceiver",
+    "com.google.android.cellbroadcastreceiver",
+    "com.android.cellbroadcastreceiver.module",
+    "com.google.android.cellbroadcastreceiver.module"
+  ],
+
+  "_alwaysHide": "Hidden even when they have no app icon: assistants, AI, payments, stores, browsers, sharing, hidden spaces. Also never picked by a find fallback (so YouTube Music cannot become the Music app).",
+  "alwaysHide": [
+    "com.google.android.googlequicksearchbox",
+    "com.google.android.apps.bard",
+    "com.google.android.apps.googleassistant",
+    "com.google.android.as",
+    "com.google.android.as.oss",
+    "com.samsung.android.bixby.agent",
+    "com.samsung.android.bixby.wakeup",
+    "com.samsung.android.bixby.service",
+    "com.samsung.android.bixbyvision.framework",
+    "com.samsung.android.visionintelligence",
+    "com.samsung.android.intellivoiceservice",
+    "com.samsung.android.app.interpreter",
+    "com.samsung.android.smartsuggestions",
+    "com.samsung.android.app.spage",
+    "com.samsung.android.spay",
+    "com.samsung.android.samsungpay.gear",
+    "com.google.android.apps.walletnfcrel",
+    "com.samsung.knox.securefolder",
+    "com.samsung.android.app.routines",
+    "com.sec.android.desktopmode.uiservice",
+    "com.samsung.android.app.cocktailbarservice",
+    "com.samsung.android.service.aircommand",
+    "com.samsung.android.app.sharelive",
+    "com.samsung.android.scloud",
+    "com.samsung.android.game.gamehome",
+    "com.samsung.android.game.gametools",
+    "com.android.vending",
+    "com.sec.android.app.samsungapps",
+    "com.sec.android.app.sbrowser",
+    "com.android.chrome",
+    "com.sec.android.gallery3d",
+    "com.google.android.apps.photos",
+    "com.google.android.youtube",
+    "com.google.android.apps.youtube.music",
+    "com.spotify.music",
+    "com.google.android.gm"
+  ],
+
+  "_lockTaskExtras": "System screens that may appear in kiosk mode: permission prompts, the in-call screen and emergency dialer, the 'open with' chooser, file and ringtone pickers, emergency alerts, Samsung SOS. The photo picker (a photo grid) is left out on purpose.",
+  "lockTaskExtras": [
+    "android",
+    "com.android.intentresolver",
+    "com.android.permissioncontroller",
+    "com.google.android.permissioncontroller",
+    "com.android.phone",
+    "com.android.server.telecom",
+    "com.android.documentsui",
+    "com.google.android.documentsui",
+    "com.android.providers.media",
+    "com.android.soundpicker",
+    "com.google.android.soundpicker",
+    "com.android.cellbroadcastreceiver",
+    "com.google.android.cellbroadcastreceiver",
+    "com.android.cellbroadcastreceiver.module",
+    "com.google.android.cellbroadcastreceiver.module",
+    "com.android.emergency",
+    "com.samsung.android.emergency"
+  ],
+
+  "_sensorPermissions": "Denied to every app and service that is not in apps or sensorExceptions.",
+  "sensorPermissions": [
+    "android.permission.CAMERA",
+    "android.permission.RECORD_AUDIO",
+    "android.permission.ACCESS_FINE_LOCATION",
+    "android.permission.ACCESS_COARSE_LOCATION",
+    "android.permission.ACCESS_BACKGROUND_LOCATION",
+    "android.permission.BODY_SENSORS",
+    "android.permission.BODY_SENSORS_BACKGROUND",
+    "android.permission.ACTIVITY_RECOGNITION",
+    "android.permission.NEARBY_WIFI_DEVICES",
+    "android.permission.BLUETOOTH_SCAN",
+    "android.permission.BLUETOOTH_CONNECT",
+    "android.permission.BLUETOOTH_ADVERTISE",
+    "android.permission.UWB_RANGING"
+  ],
+
+  "_sensorExceptions": "Keep their system grants: Google Play services (Maps gets its GPS location through it), emergency calling and location, and core system parts.",
+  "sensorExceptions": [
+    "android",
+    "com.android.systemui",
+    "com.google.android.gms",
+    "com.android.phone",
+    "com.android.server.telecom",
+    "com.android.emergency",
+    "com.samsung.android.emergency",
+    "com.samsung.android.location",
+    "com.sec.location.nsflp2",
+    "com.android.location.fused",
+    "com.android.bluetooth"
+  ],
+
+  "_restrictions": "Android user restrictions. Wi-Fi, Bluetooth, NFC, install and location restrictions are added by Keeper from the radios block and the Admin switches. Unknown names are reported as not supported and skipped, so names for newer Android versions can be listed here safely.",
+  "restrictions": [
+    "no_uninstall_apps",
+    "no_control_apps",
+    "no_add_user",
+    "no_add_managed_profile",
+    "no_add_clone_profile",
+    "no_add_private_profile",
+    "no_modify_accounts",
+    "no_config_vpn",
+    "disallow_config_private_dns",
+    "no_config_date_time",
+    "no_network_reset",
+    "no_config_mobile_networks",
+    "no_config_tethering",
+    "no_config_credentials",
+    "no_create_windows",
+    "no_content_capture",
+    "no_content_suggestions",
+    "no_assist_content",
+    "no_autofill",
+    "no_printing",
+    "no_grant_admin",
+    "disallow_config_default_apps",
+    "no_ultra_wideband_radio",
+    "no_fun"
+  ],
+
+  "_restrictionsOutsideDebug": "Applied only when debugMode is false.",
+  "restrictionsOutsideDebug": [
+    "no_debugging_features",
+    "no_factory_reset",
+    "no_safe_boot"
+  ]
+}

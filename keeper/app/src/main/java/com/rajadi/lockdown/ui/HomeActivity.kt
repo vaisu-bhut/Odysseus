@@ -1,0 +1,356 @@
+package com.rajadi.lockdown.ui
+
+import android.app.ActivityManager
+import android.app.admin.DevicePolicyManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Bundle
+import android.text.format.DateFormat
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.graphics.drawable.toBitmap
+import com.rajadi.lockdown.Keeper
+import com.rajadi.lockdown.enforce.Enforcer
+import com.rajadi.lockdown.policy.PolicyStore
+import com.rajadi.lockdown.state.KeeperState
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+
+private enum class Mode { LOADING, NOT_OWNER, READY, LOCKED }
+
+data class Tile(val label: String, val pkg: String, val icon: ImageBitmap?, val online: Boolean)
+
+data class ReviewRow(val label: String, val pkg: String?, val online: Boolean, val sharedWith: String?)
+
+/**
+ * Keeper's home screen. Three states:
+ * not device owner yet (shows the PC command), ready to lock (shows what was found), locked (the home screen).
+ */
+class HomeActivity : ComponentActivity() {
+    private var mode by mutableStateOf(Mode.LOADING)
+    private var tiles by mutableStateOf<List<Tile>>(emptyList())
+    private var review by mutableStateOf<List<ReviewRow>>(emptyList())
+    private var working by mutableStateOf(false)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        keeperEdgeToEdge()
+        setContent {
+            KeeperTheme {
+                // Home never goes "back" anywhere.
+                BackHandler(enabled = mode == Mode.LOCKED) { }
+                val grayscale = remember { PolicyStore.get(this).grayscaleIcons }
+                when (mode) {
+                    Mode.LOADING -> Box(Modifier.page())
+                    Mode.NOT_OWNER -> NotOwnerScreen()
+                    Mode.READY -> ReviewScreen(review, working, onLock = ::lockPhone)
+                    Mode.LOCKED -> HomeScreen(
+                        tiles = tiles,
+                        grayscale = grayscale,
+                        onOpen = ::open,
+                        onSettings = { startActivity(Intent(this, SettingsActivity::class.java)) },
+                        onAdmin = { startActivity(Intent(this, AdminActivity::class.java)) },
+                    )
+                }
+            }
+        }
+    }
+
+    // Re-reads state when a pass or a removal finishes, even if it was started from adb or a broadcast.
+    private val onKeeperChanged: () -> Unit = { refresh() }
+
+    override fun onStart() {
+        super.onStart()
+        Keeper.addListener(onKeeperChanged)
+    }
+
+    override fun onStop() {
+        Keeper.removeListener(onKeeperChanged)
+        super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refresh()
+    }
+
+    private fun refresh() {
+        val enforcer = Enforcer(this)
+        val state = KeeperState(this)
+        val policy = PolicyStore.get(this)
+        mode = when {
+            !enforcer.isDeviceOwner() -> Mode.NOT_OWNER
+            !state.locked -> Mode.READY
+            else -> Mode.LOCKED
+        }
+        // Not locked any more (removed from Admin or from adb): leave kiosk mode if still in it.
+        if (mode != Mode.LOCKED) {
+            val am = getSystemService(ActivityManager::class.java)
+            if (am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE) runCatching { stopLockTask() }
+        }
+        when (mode) {
+            Mode.READY -> review = enforcer.resolve(policy).map { ReviewRow(it.rule.label, it.pkg, it.rule.internet, it.sharedWith) }
+            Mode.LOCKED -> {
+                tiles = enforcer.resolve(policy)
+                    // A role that shares its app with an earlier role (dialer and contacts in one app) gets no second tile.
+                    .filter { it.rule.showOnHome && it.pkg != null && it.sharedWith == null }
+                    .mapNotNull { app ->
+                        val pkg = app.pkg ?: return@mapNotNull null
+                        if (packageManager.getLaunchIntentForPackage(pkg) == null) return@mapNotNull null
+                        Tile(app.rule.label, pkg, loadIcon(pkg), app.rule.internet)
+                    }
+                    .distinctBy { it.pkg }
+                startKioskIfAllowed()
+                // A light safety net: re-check the whole phone at most every six hours.
+                if (System.currentTimeMillis() - state.lastApplyAt > SIX_HOURS) Keeper.applyAsync(this, "periodic check")
+            }
+            else -> Unit
+        }
+    }
+
+    private fun lockPhone() {
+        working = true
+        KeeperState(this).locked = true
+        Keeper.applyAsync(this, "first lock") {
+            working = false
+            refresh()
+        }
+    }
+
+    private fun startKioskIfAllowed() {
+        if (!PolicyStore.get(this).lockTask) return
+        val dpm = getSystemService(DevicePolicyManager::class.java)
+        val am = getSystemService(ActivityManager::class.java)
+        if (dpm.isLockTaskPermitted(packageName) && am.lockTaskModeState == ActivityManager.LOCK_TASK_MODE_NONE) {
+            runCatching { startLockTask() }
+        }
+    }
+
+    private fun open(tile: Tile) {
+        val intent = packageManager.getLaunchIntentForPackage(tile.pkg) ?: return
+        runCatching { startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    }
+
+    private fun loadIcon(pkg: String): ImageBitmap? =
+        runCatching { packageManager.getApplicationIcon(pkg).toBitmap(96, 96).asImageBitmap() }.getOrNull()
+
+    private companion object {
+        const val SIX_HOURS = 6 * 60 * 60 * 1000L
+    }
+}
+
+@Composable
+private fun HomeScreen(
+    tiles: List<Tile>,
+    grayscale: Boolean,
+    onOpen: (Tile) -> Unit,
+    onSettings: () -> Unit,
+    onAdmin: () -> Unit,
+) {
+    val context = LocalContext.current
+    var now by remember { mutableStateOf(LocalDateTime.now()) }
+    // The clock follows Android's minute tick and refreshes the moment the screen wakes,
+    // so it never shows the time from before the phone slept.
+    DisposableEffect(Unit) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, intent: Intent) {
+                now = LocalDateTime.now()
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIME_TICK)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        now = LocalDateTime.now()
+        onDispose { context.unregisterReceiver(receiver) }
+    }
+    val timePattern = if (DateFormat.is24HourFormat(context)) "HH:mm" else "h:mm"
+    val iconFilter = remember(grayscale) {
+        if (grayscale) ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) }) else null
+    }
+
+    Column(Modifier.page()) {
+        // Long-press the clock to open Admin.
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .pointerInput(Unit) { detectTapGestures(onLongPress = { onAdmin() }) }
+                .padding(top = 24.dp, bottom = 32.dp),
+        ) {
+            Text(
+                now.format(DateTimeFormatter.ofPattern(timePattern)),
+                color = KeeperColors.ink,
+                fontSize = 64.sp,
+                fontWeight = FontWeight.Light,
+            )
+            Text(
+                now.format(DateTimeFormatter.ofPattern("EEEE, d MMMM")),
+                color = KeeperColors.dim,
+                fontSize = 16.sp,
+            )
+        }
+
+        LazyColumn(Modifier.weight(1f)) {
+            items(tiles, key = { it.pkg }) { tile ->
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpen(tile) }
+                        .padding(vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (tile.icon != null) {
+                        Image(tile.icon, contentDescription = null, colorFilter = iconFilter, modifier = Modifier.size(28.dp))
+                    } else {
+                        Spacer(Modifier.size(28.dp))
+                    }
+                    Spacer(Modifier.size(18.dp))
+                    Text(tile.label, color = KeeperColors.ink, fontSize = 22.sp, modifier = Modifier.weight(1f))
+                    if (tile.online) Text("online", color = KeeperColors.dim, fontSize = 13.sp)
+                }
+            }
+        }
+
+        HorizontalDivider(color = KeeperColors.line)
+        Text(
+            "Settings",
+            color = KeeperColors.dim,
+            fontSize = 18.sp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onSettings)
+                .padding(vertical = 16.dp),
+        )
+    }
+}
+
+@Composable
+private fun ReviewScreen(rows: List<ReviewRow>, working: Boolean, onLock: () -> Unit) {
+    Column(Modifier.page()) {
+        Text("Ready to lock", color = KeeperColors.ink, fontSize = 30.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Keeper is in charge of this phone. These apps will stay. Everything else gets hidden, and only the apps marked online can reach the internet.",
+            color = KeeperColors.dim,
+            fontSize = 15.sp,
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Install anything you still need first. After locking, installs are blocked until you allow them in Admin.",
+            color = KeeperColors.warn,
+            fontSize = 14.sp,
+        )
+        Spacer(Modifier.height(16.dp))
+        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            items(rows) { row ->
+                Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(row.label + if (row.online) "  (online)" else "", color = KeeperColors.ink, fontSize = 17.sp)
+                        Text(
+                            when {
+                                row.pkg == null -> "Not installed"
+                                row.sharedWith != null -> "${row.pkg} (same app as ${row.sharedWith})"
+                                else -> row.pkg
+                            },
+                            color = if (row.pkg == null) KeeperColors.warn else KeeperColors.dim,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                    Text(if (row.pkg == null) "Missing" else "Found", color = if (row.pkg == null) KeeperColors.warn else KeeperColors.accent, fontSize = 14.sp)
+                }
+                HorizontalDivider(color = KeeperColors.line)
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        Button(onClick = onLock, enabled = !working, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(10.dp)) {
+            Text(if (working) "Locking..." else "Lock this phone", fontSize = 17.sp)
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "While debug mode is on, long-press the clock on the home screen to open Admin and remove the lockdown.",
+            color = KeeperColors.dim,
+            fontSize = 13.sp,
+        )
+    }
+}
+
+@Composable
+private fun NotOwnerScreen() {
+    Column(Modifier.page(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Text("Keeper is installed", color = KeeperColors.ink, fontSize = 30.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            "It is not in charge of the phone yet. Nothing is locked. To hand it control, connect the phone to your PC with USB debugging on and run:",
+            color = KeeperColors.dim,
+            fontSize = 15.sp,
+        )
+        SelectionContainer {
+            Text(
+                "adb shell dpm set-device-owner com.rajadi.lockdown/.admin.KeeperAdminReceiver",
+                color = KeeperColors.ink,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 14.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(KeeperColors.panel, RoundedCornerShape(8.dp))
+                    .padding(14.dp),
+            )
+        }
+        Text(
+            "The command only works when the phone has no accounts signed in (Google, Samsung) and no Secure Folder. You can sign back in afterwards. Then open Keeper again.",
+            color = KeeperColors.dim,
+            fontSize = 14.sp,
+        )
+        Text(
+            "On Android 16 the command is refused once setup is finished, even with no accounts. The README has the extra lines that mark setup unfinished for a moment.",
+            color = KeeperColors.warn,
+            fontSize = 14.sp,
+        )
+    }
+}
