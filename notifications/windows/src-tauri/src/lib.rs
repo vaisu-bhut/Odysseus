@@ -200,6 +200,26 @@ fn toggle_main(app: &AppHandle) {
     }
 }
 
+/// The window appears and disappears at once, without Windows' fade.
+#[cfg(windows)]
+fn no_window_fade(window: &WebviewWindow) {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, value: *const core::ffi::c_void, size: u32) -> i32;
+    }
+    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+    if let Ok(hwnd) = window.hwnd() {
+        let disabled: i32 = 1;
+        // SAFETY: a valid window handle and a 4-byte BOOL, as the API expects.
+        unsafe {
+            DwmSetWindowAttribute(hwnd.0 as isize, DWMWA_TRANSITIONS_FORCEDISABLED, &disabled as *const i32 as *const _, 4);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn no_window_fade(_window: &WebviewWindow) {}
+
 /// Turns on start-with-Windows the first time the widget runs. After that the setting in the
 /// widget decides, so turning it off sticks.
 fn enable_autostart_once(app: &AppHandle) {
@@ -239,6 +259,9 @@ pub fn run() {
         ])
         .setup(|app| {
             enable_autostart_once(app.handle());
+            if let Some(window) = app.get_webview_window("main") {
+                no_window_fade(&window);
+            }
 
             let show = MenuItem::with_id(app, "show", "Show inbox", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit Calm Inbox", true, None::<&str>)?;

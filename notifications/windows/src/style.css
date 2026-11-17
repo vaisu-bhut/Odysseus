@@ -182,7 +182,7 @@ footer {
 }
 footer.error { color: var(--warn); }
 
-@media (prefers-reduced-motion: no-preference) {
-  .item { transition: background-color 0.15s; }
-}
 .item:hover { background: var(--panel); }
+
+/* No motion anywhere: changes show at once. */
+*, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
