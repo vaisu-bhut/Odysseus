@@ -11,11 +11,13 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.rajadi.lockdown.notify.Notifier
+import com.rajadi.lockdown.notify.data.CheckStatus
 import com.rajadi.lockdown.notify.data.Config
 import com.rajadi.lockdown.notify.data.InMessage
 import com.rajadi.lockdown.notify.data.Incoming
 import com.rajadi.lockdown.notify.data.Outbox
 import com.rajadi.lockdown.notify.net.InboxClient
+import com.rajadi.lockdown.notify.net.InboxRefused
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONException
@@ -58,11 +60,18 @@ class FetchWorker(context: Context, params: WorkerParameters) : CoroutineWorker(
                 Notifier.digestIfDue(ctx)
             }
             if (Outbox.repliesAwaitingResult(ctx).isNotEmpty()) Outbox.applyReplyResults(ctx, client.replyResults())
+            CheckStatus.record(ctx, null)
+            Result.success()
+        } catch (e: InboxRefused) {
+            // A wrong token never fixes itself: say so on the Inbox tab instead of showing an empty inbox.
+            CheckStatus.record(ctx, e.message ?: "The inbox refused the check.")
             Result.success()
         } catch (e: IOException) {
             // No signal. The periodic check comes back anyway; a one-off check tries a couple more times.
+            CheckStatus.record(ctx, "Waiting for signal")
             if (tags.contains(TAG_NOW) && runAttemptCount < 3) Result.retry() else Result.success()
         } catch (e: JSONException) {
+            CheckStatus.record(ctx, "Unexpected reply from the inbox. Check the address.")
             Result.success()
         }
     }

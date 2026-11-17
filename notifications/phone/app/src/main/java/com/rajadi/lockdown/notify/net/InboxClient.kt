@@ -22,6 +22,9 @@ sealed interface SendResult {
 
 data class Page(val messages: List<InMessage>, val cursor: String, val more: Boolean)
 
+/** The inbox answered but would not hand over messages (wrong token, for example). */
+class InboxRefused(reason: String) : IOException(reason)
+
 /** Plain HTTPS, no Google services, so it works through Keeper's firewall. */
 class InboxClient(private val config: InboxConfig) {
 
@@ -61,7 +64,7 @@ class InboxClient(private val config: InboxConfig) {
     /** Messages for the phone after [after]. Throws IOException when offline. */
     fun incoming(after: String): Page {
         val (code, reply) = request("GET", "/incoming?limit=100" + if (after.isNotEmpty()) "&after=" + enc(after) else "", null)
-        if (code != 200) throw IOException("Inbox answered $code")
+        refusal(code)?.let { throw InboxRefused(it) }
         val root = JSONObject(reply)
         val array = root.getJSONArray("messages")
         val messages = List(array.length()) { Incoming.fromJson(array.getJSONObject(it)) }
@@ -74,7 +77,7 @@ class InboxClient(private val config: InboxConfig) {
         var after = ""
         repeat(10) {
             val (code, reply) = request("GET", "/replies?limit=100" + if (after.isNotEmpty()) "&after=" + enc(after) else "", null)
-            if (code != 200) throw IOException("Inbox answered $code")
+            refusal(code)?.let { throw InboxRefused(it) }
             val root = JSONObject(reply)
             val array = root.getJSONArray("replies")
             for (i in 0 until array.length()) {
@@ -87,12 +90,25 @@ class InboxClient(private val config: InboxConfig) {
         return out
     }
 
-    /** Null when the inbox answers. Otherwise a short reason. */
+    /** Null when the inbox answers and takes the token. Otherwise a short reason. */
     fun check(): String? = try {
-        val (code, _) = request("GET", "/health", null)
-        if (code == 200) null else "The address answered with error $code. Check it."
+        val (health, _) = request("GET", "/health", null)
+        if (health != 200) {
+            "The address answered with error $health. Check it."
+        } else {
+            val (code, _) = request("GET", "/incoming?limit=1", null)
+            refusal(code)
+        }
     } catch (e: IOException) {
         "Could not reach the inbox: ${e.javaClass.simpleName}"
+    }
+
+    /** Why the inbox did not hand over what was asked, or null when it did. */
+    private fun refusal(code: Int): String? = when (code) {
+        200 -> null
+        401 -> "The inbox did not accept the token. Check Settings."
+        403 -> "This token cannot read the inbox. Use the phone token."
+        else -> "The inbox answered with error $code."
     }
 
     private fun request(method: String, path: String, body: String?): Pair<Int, String> {

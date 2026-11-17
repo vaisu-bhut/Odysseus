@@ -1,9 +1,12 @@
 package com.rajadi.lockdown.notify.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.text.format.DateFormat
+import android.text.format.DateUtils
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -14,6 +17,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -27,6 +32,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -42,16 +49,21 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rajadi.lockdown.notify.Notifier
+import com.rajadi.lockdown.notify.data.CheckStatus
 import com.rajadi.lockdown.notify.data.Config
 import com.rajadi.lockdown.notify.data.InMessage
 import com.rajadi.lockdown.notify.data.InboxConfig
@@ -76,7 +88,12 @@ class MainActivity : ComponentActivity() {
         darkEdgeToEdge()
         Outbox.ensureLoaded(this)
         Incoming.ensureLoaded(this)
-        openKey = intent?.getStringExtra(Notifier.EXTRA_OPEN)
+        CheckStatus.ensureLoaded(this)
+        // A tapped notification opens its message once: not again when the phone is turned or the
+        // app is reopened from the recent apps.
+        val fresh = savedInstanceState == null && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+        if (fresh) openKey = intent.getStringExtra(Notifier.EXTRA_OPEN)
+        intent.removeExtra(Notifier.EXTRA_OPEN)
         // Anything left from last time goes out as soon as there is signal.
         if (Outbox.hasPending(this)) SendWorker.enqueue(this)
         if (Config.load(this) != null) {
@@ -88,24 +105,33 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        setIntent(intent)
         openKey = intent.getStringExtra(Notifier.EXTRA_OPEN)
+        intent.removeExtra(Notifier.EXTRA_OPEN)
+        setIntent(intent)
     }
 }
 
 private enum class Tab { INBOX, TO_PC }
 
+/**
+ * Every screen has a way back, nothing has to be set up before a note to the PC can be written
+ * (it waits on the phone), and typed text survives switching tabs, opening Settings and turning
+ * the phone. Every screen scrolls, so nothing is out of reach with a large font or the keyboard open.
+ */
 @Composable
 private fun NotifyApp(openKey: String?, onOpened: () -> Unit) {
     val context = LocalContext.current
+    val drafts = rememberSaveableStateHolder()
     var configured by remember { mutableStateOf(Config.load(context) != null) }
-    var editing by remember { mutableStateOf(!configured) }
-    var tab by remember { mutableStateOf(Tab.INBOX) }
-    var selected by remember { mutableStateOf<String?>(null) }
+    var editing by rememberSaveable { mutableStateOf(false) }
+    var tab by rememberSaveable { mutableStateOf(Tab.INBOX) }
+    var selected by rememberSaveable { mutableStateOf<String?>(null) }
+    var pcDraft by rememberSaveable { mutableStateOf("") }
 
     // A tapped notification opens that message.
     LaunchedEffect(openKey) {
         if (openKey != null) {
+            editing = false
             tab = Tab.INBOX
             selected = openKey
             onOpened()
@@ -121,34 +147,119 @@ private fun NotifyApp(openKey: String?, onOpened: () -> Unit) {
 
     when {
         editing -> SettingsScreen(
-            canCancel = configured,
-            onSaved = {
-                configured = true
+            onDone = {
+                configured = Config.load(context) != null
                 editing = false
             },
-            onCancel = { editing = false },
         )
-        selected != null -> MessageScreen(selected!!, onBack = { selected = null })
-        else -> Column(androidx.compose.ui.Modifier.page(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            TabsRow(tab, onTab = { tab = it }, onSettings = { editing = true })
-            when (tab) {
-                Tab.INBOX -> InboxList(onOpen = { selected = it })
-                Tab.TO_PC -> WriteBody()
+        selected != null -> {
+            val key = selected!!
+            // Each message keeps its own half-written reply.
+            drafts.SaveableStateProvider("reply:$key") { MessageScreen(key, onBack = { selected = null }) }
+        }
+        else -> MainScreen(
+            tab = tab,
+            configured = configured,
+            pcDraft = pcDraft,
+            onPcDraft = { pcDraft = it },
+            onTab = { tab = it },
+            onOpen = { selected = it },
+            onSettings = { editing = true },
+        )
+    }
+}
+
+/** Both tabs in one list, so the messages are never squeezed out by what is above them. */
+@Composable
+private fun MainScreen(
+    tab: Tab,
+    configured: Boolean,
+    pcDraft: String,
+    onPcDraft: (String) -> Unit,
+    onTab: (Tab) -> Unit,
+    onOpen: (String) -> Unit,
+    onSettings: () -> Unit,
+) {
+    val context = LocalContext.current
+    val incoming by Incoming.items.collectAsState()
+    val outbox by Outbox.items.collectAsState()
+    val last by CheckStatus.last.collectAsState()
+    val unseen = incoming.count { !it.seen }
+    val notes = outbox.filter { it.kind == Kind.NOTE }.asReversed()
+
+    LazyColumn(Modifier.page()) {
+        item(key = "tabs") { TabsRow(tab, unseen, onTab, onSettings) }
+        if (!configured) {
+            item(key = "setup") {
+                Row(Modifier.padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Not set up yet: no messages come in, and notes to your PC wait on this phone until Settings has the inbox address.",
+                        color = NotifyColors.warn, fontSize = 13.sp, modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onSettings) { Text("Set up", maxLines = 1) }
+                }
+            }
+        }
+        when (tab) {
+            Tab.INBOX -> {
+                val problem = last?.problem
+                if (configured && problem != null) {
+                    item(key = "check") {
+                        Row(Modifier.padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Last check ${shortTime(context, last!!.at)}: $problem",
+                                color = NotifyColors.warn, fontSize = 13.sp, modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = { FetchWorker.checkSoon(context) }) { Text("Check now", maxLines = 1) }
+                        }
+                    }
+                }
+                if (incoming.isEmpty()) {
+                    item(key = "inbox-empty") {
+                        Text(
+                            "Messages from Gmail and Slack show up here. Right-away ones notify you; the rest wait for the digest at 12:00 and 18:00.",
+                            color = NotifyColors.dim,
+                            fontSize = 14.sp,
+                        )
+                    }
+                }
+                items(incoming, key = { "in:" + it.key }) { m ->
+                    InboxRow(m, onClick = { onOpen(m.key) })
+                    HorizontalDivider(color = NotifyColors.line)
+                }
+            }
+            Tab.TO_PC -> {
+                item(key = "pc-write") { WriteBox(pcDraft, onPcDraft) }
+                if (notes.isEmpty()) {
+                    item(key = "pc-empty") {
+                        Text("Notes you send show up here and on your PC.", color = NotifyColors.dim, fontSize = 14.sp)
+                    }
+                }
+                items(notes, key = { "pc:" + it.id }) { message ->
+                    NoteRow(
+                        message = message,
+                        onRetry = {
+                            Outbox.retry(context, message.id)
+                            SendWorker.enqueue(context)
+                        },
+                    )
+                    HorizontalDivider(color = NotifyColors.line)
+                }
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun TabsRow(tab: Tab, onTab: (Tab) -> Unit, onSettings: () -> Unit) {
-    val incoming by Incoming.items.collectAsState()
-    val unseen = incoming.count { !it.seen }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        TabLabel("Inbox" + if (unseen > 0) " ($unseen)" else "", tab == Tab.INBOX) { onTab(Tab.INBOX) }
-        Spacer(Modifier.width(18.dp))
-        TabLabel("To your PC", tab == Tab.TO_PC) { onTab(Tab.TO_PC) }
-        Spacer(Modifier.weight(1f))
-        TextButton(onClick = onSettings) { Text("Settings", color = NotifyColors.dim) }
+private fun TabsRow(tab: Tab, unseen: Int, onTab: (Tab) -> Unit, onSettings: () -> Unit) {
+    // Settings keeps its full width; with a large font the two tabs wrap onto two lines instead.
+    Row(Modifier.padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+            TabLabel("Inbox" + if (unseen > 0) " ($unseen)" else "", tab == Tab.INBOX) { onTab(Tab.INBOX) }
+            TabLabel("To your PC", tab == Tab.TO_PC) { onTab(Tab.TO_PC) }
+        }
+        TextButton(onClick = onSettings) { Text("Settings", color = NotifyColors.dim, maxLines = 1, softWrap = false) }
     }
 }
 
@@ -159,6 +270,8 @@ private fun TabLabel(text: String, active: Boolean, onClick: () -> Unit) {
         color = if (active) NotifyColors.ink else NotifyColors.dim,
         fontSize = 22.sp,
         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+        maxLines = 1,
+        softWrap = false,
         modifier = Modifier.clickable(onClick = onClick).padding(vertical = 6.dp),
     )
 }
@@ -166,28 +279,9 @@ private fun TabLabel(text: String, active: Boolean, onClick: () -> Unit) {
 // ---------------------------------------------------------------------- inbox
 
 @Composable
-private fun InboxList(onOpen: (String) -> Unit) {
-    val items by Incoming.items.collectAsState()
-    if (items.isEmpty()) {
-        Text(
-            "Messages from Gmail and Slack show up here. Right-away ones notify you; the rest wait for the digest at 12:00 and 18:00.",
-            color = NotifyColors.dim,
-            fontSize = 14.sp,
-        )
-        return
-    }
-    LazyColumn {
-        items(items, key = { it.key }) { m ->
-            InboxRow(m, onClick = { onOpen(m.key) })
-            HorizontalDivider(color = NotifyColors.line)
-        }
-    }
-}
-
-@Composable
 private fun InboxRow(m: InMessage, onClick: () -> Unit) {
     val context = LocalContext.current
-    val time = remember(m.receivedAt) { shortTime(context, m.sentAt) }
+    val time = remember(m.sentAt) { shortTime(context, m.sentAt) }
     Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 10.dp), verticalAlignment = Alignment.Top) {
         Box(
             Modifier.padding(top = 7.dp).size(8.dp)
@@ -206,7 +300,7 @@ private fun InboxRow(m: InMessage, onClick: () -> Unit) {
             Text(m.text, color = NotifyColors.dim, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         Spacer(Modifier.width(8.dp))
-        Text(time, color = NotifyColors.dim, fontSize = 12.sp)
+        Text(time, color = NotifyColors.dim, fontSize = 12.sp, maxLines = 1)
     }
 }
 
@@ -216,12 +310,12 @@ private fun MessageScreen(key: String, onBack: () -> Unit) {
     val items by Incoming.items.collectAsState()
     val outbox by Outbox.items.collectAsState()
     val message = items.firstOrNull { it.key == key }
-    var text by remember { mutableStateOf("") }
+    var text by rememberSaveable { mutableStateOf("") }
     BackHandler { onBack() }
     LaunchedEffect(key) { Incoming.markSeen(context, key) }
 
     Column(Modifier.page().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        TextButton(onClick = onBack) { Text("Back", color = NotifyColors.dim) }
+        TextButton(onClick = onBack) { Text("Back", color = NotifyColors.dim, maxLines = 1) }
         if (message == null) {
             Text("This message is no longer on the phone.", color = NotifyColors.dim)
             return@Column
@@ -243,6 +337,7 @@ private fun MessageScreen(key: String, onBack: () -> Unit) {
                 value = text,
                 onValueChange = { text = it.take(Outbox.MAX_TEXT) },
                 placeholder = { Text("Reply on ${Notifier.label(message.platform)}") },
+                maxLines = 6,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 90.dp),
             )
             Button(
@@ -255,9 +350,9 @@ private fun MessageScreen(key: String, onBack: () -> Unit) {
                     }
                 },
                 enabled = text.isNotBlank(),
-                modifier = Modifier.fillMaxWidth().height(48.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 shape = RoundedCornerShape(10.dp),
-            ) { Text("Send reply") }
+            ) { Text("Send reply", maxLines = 1) }
         } else {
             Text("Replies to this message are not possible from the phone.", color = NotifyColors.dim, fontSize = 13.sp)
         }
@@ -283,7 +378,7 @@ private fun ReplyRow(reply: OutMessage, platform: String) {
                 TextButton(onClick = {
                     Outbox.retry(context, reply.id)
                     SendWorker.enqueue(context)
-                }) { Text("Retry") }
+                }) { Text("Retry", maxLines = 1) }
             }
         }
     }
@@ -292,48 +387,30 @@ private fun ReplyRow(reply: OutMessage, platform: String) {
 // ---------------------------------------------------------------------- to PC
 
 @Composable
-private fun WriteBody() {
+private fun WriteBox(text: String, onText: (String) -> Unit) {
     val context = LocalContext.current
-    val all by Outbox.items.collectAsState()
-    val notes = all.filter { it.kind == Kind.NOTE }
-    var text by remember { mutableStateOf("") }
-
-    OutlinedTextField(
-        value = text,
-        onValueChange = { text = it.take(Outbox.MAX_TEXT) },
-        placeholder = { Text("A note, a reminder, a link to look at later") },
-        modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp),
-        supportingText = { Text("${text.length} / ${Outbox.MAX_TEXT}", color = NotifyColors.dim) },
-    )
-    Button(
-        onClick = {
-            val clean = text.trim()
-            if (clean.isNotEmpty()) {
-                Outbox.add(context, clean)
-                SendWorker.enqueue(context)
-                text = ""
-            }
-        },
-        enabled = text.isNotBlank(),
-        modifier = Modifier.fillMaxWidth().height(50.dp),
-        shape = RoundedCornerShape(10.dp),
-    ) { Text("Send", fontSize = 17.sp) }
-
-    Spacer(Modifier.height(6.dp))
-    if (notes.isEmpty()) {
-        Text("Notes you send show up here and on your PC.", color = NotifyColors.dim, fontSize = 14.sp)
-    }
-    LazyColumn {
-        items(notes.asReversed(), key = { it.id }) { message ->
-            NoteRow(
-                message = message,
-                onRetry = {
-                    Outbox.retry(context, message.id)
+    Column(Modifier.padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        OutlinedTextField(
+            value = text,
+            onValueChange = { onText(it.take(Outbox.MAX_TEXT)) },
+            placeholder = { Text("A note, a reminder, a link to look at later") },
+            maxLines = 8,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp),
+            supportingText = { Text("${text.length} / ${Outbox.MAX_TEXT}", color = NotifyColors.dim) },
+        )
+        Button(
+            onClick = {
+                val clean = text.trim()
+                if (clean.isNotEmpty()) {
+                    Outbox.add(context, clean)
                     SendWorker.enqueue(context)
-                },
-            )
-            HorizontalDivider(color = NotifyColors.line)
-        }
+                    onText("")
+                }
+            },
+            enabled = text.isNotBlank(),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+            shape = RoundedCornerShape(10.dp),
+        ) { Text("Send", fontSize = 17.sp, maxLines = 1) }
     }
 }
 
@@ -354,37 +431,50 @@ private fun NoteRow(message: OutMessage, onRetry: () -> Unit) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(label, color = color, fontSize = 13.sp, modifier = Modifier.weight(1f))
             if (message.status == Status.FAILED || (message.status == Status.QUEUED && message.error != null)) {
-                TextButton(onClick = onRetry) { Text(if (message.status == Status.FAILED) "Retry" else "Try now") }
+                TextButton(onClick = onRetry) { Text(if (message.status == Status.FAILED) "Retry" else "Try now", maxLines = 1) }
             }
         }
     }
 }
 
-private fun shortTime(context: android.content.Context, ms: Long): String {
-    val today = android.text.format.DateUtils.isToday(ms)
-    return if (today) android.text.format.DateFormat.getTimeFormat(context).format(Date(ms))
-    else android.text.format.DateFormat.getMediumDateFormat(context).format(Date(ms))
-}
+private fun shortTime(context: Context, ms: Long): String =
+    if (DateUtils.isToday(ms)) DateFormat.getTimeFormat(context).format(Date(ms))
+    else DateFormat.getMediumDateFormat(context).format(Date(ms))
 
-private fun fullTime(context: android.content.Context, ms: Long): String =
-    android.text.format.DateFormat.getMediumDateFormat(context).format(Date(ms)) + ", " +
-        android.text.format.DateFormat.getTimeFormat(context).format(Date(ms))
+private fun fullTime(context: Context, ms: Long): String =
+    DateFormat.getMediumDateFormat(context).format(Date(ms)) + ", " + DateFormat.getTimeFormat(context).format(Date(ms))
 
 // ---------------------------------------------------------------------- settings
 
 @Composable
-private fun SettingsScreen(canCancel: Boolean, onSaved: () -> Unit, onCancel: () -> Unit) {
+private fun SettingsScreen(onDone: () -> Unit) {
     val context = LocalContext.current
-    val saved = remember { Config.load(context) }
-    var url by remember { mutableStateOf(saved?.url ?: "") }
-    var token by remember { mutableStateOf(saved?.token ?: "") }
+    val stored = remember { Config.stored(context) }
+    var url by rememberSaveable { mutableStateOf(stored?.url ?: "") }
+    var token by rememberSaveable { mutableStateOf(stored?.token ?: "") }
     var message by remember { mutableStateOf("") }
     var checking by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
-    BackHandler(enabled = canCancel) { onCancel() }
+    // The app works without settings (notes wait on the phone), so this screen can always be left.
+    BackHandler { onDone() }
 
-    Column(Modifier.page(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    fun save() {
+        val problem = Config.problemWith(url, token)
+        if (problem != null) {
+            message = problem
+            return
+        }
+        Config.save(context, url, token)
+        Outbox.requeueFailed(context)
+        SendWorker.enqueue(context)
+        FetchWorker.schedule(context)
+        FetchWorker.checkSoon(context)
+        onDone()
+    }
+
+    Column(Modifier.page().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        TextButton(onClick = onDone) { Text("Back", color = NotifyColors.dim, fontSize = 16.sp, maxLines = 1) }
         Text("Inbox settings", color = NotifyColors.ink, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
         Text(
             "The address and phone token come from the inbox setup on your PC. They can also be sent to the phone over USB (see the README), so the token never has to be typed.",
@@ -396,6 +486,7 @@ private fun SettingsScreen(canCancel: Boolean, onSaved: () -> Unit, onCancel: ()
             onValueChange = { url = it.trim() },
             label = { Text("Inbox address") },
             singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false, imeAction = ImeAction.Next),
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
@@ -404,6 +495,8 @@ private fun SettingsScreen(canCancel: Boolean, onSaved: () -> Unit, onCancel: ()
             label = { Text("Phone token") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { save() }),
             modifier = Modifier.fillMaxWidth(),
         )
         if (message.isNotEmpty()) Text(message, color = NotifyColors.warn, fontSize = 14.sp)
@@ -420,31 +513,13 @@ private fun SettingsScreen(canCancel: Boolean, onSaved: () -> Unit, onCancel: ()
                     scope.launch {
                         val result = withContext(Dispatchers.IO) { InboxClient(InboxConfig(Config.normalize(url), token)).check() }
                         checking = false
-                        message = result ?: "The inbox answered. Sending will confirm the token."
+                        message = result ?: "The inbox answered and accepted the token."
                     }
                 },
                 enabled = !checking,
                 modifier = Modifier.weight(1f),
-            ) { Text("Check") }
-            Button(
-                onClick = {
-                    val problem = Config.problemWith(url, token)
-                    if (problem != null) {
-                        message = problem
-                    } else {
-                        Config.save(context, url, token)
-                        Outbox.requeueFailed(context)
-                        SendWorker.enqueue(context)
-                        FetchWorker.schedule(context)
-                        FetchWorker.checkSoon(context)
-                        onSaved()
-                    }
-                },
-                modifier = Modifier.weight(1f),
-            ) { Text("Save") }
-        }
-        if (canCancel) {
-            TextButton(onClick = onCancel) { Text("Back", color = NotifyColors.dim) }
+            ) { Text("Check", maxLines = 1) }
+            Button(onClick = { save() }, modifier = Modifier.weight(1f)) { Text("Save", maxLines = 1) }
         }
     }
 }

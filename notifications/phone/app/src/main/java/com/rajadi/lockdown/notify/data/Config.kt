@@ -11,7 +11,11 @@ object Config {
     private const val KEY_URL = "url"
     private const val KEY_TOKEN = "token"
 
-    fun load(context: Context): InboxConfig? {
+    /** The settings, or null when there are none or they cannot work in this build (http:// in a release build). */
+    fun load(context: Context): InboxConfig? = stored(context)?.takeIf { problemWith(it.url, it.token) == null }
+
+    /** Whatever was saved, even if it cannot be used, so Settings can show it for fixing. */
+    fun stored(context: Context): InboxConfig? {
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val url = prefs.getString(KEY_URL, null)
         val token = prefs.getString(KEY_TOKEN, null)

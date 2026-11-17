@@ -22,6 +22,13 @@ How it behaves:
 - **At most 3 notifications at a time**, then a "more messages" summary.
 - **Refused notes or replies** (wrong token, for example) are set aside with the reason and a
   Retry button, so they do not hold up the rest.
+- **A wrong token shows.** Settings > Check tests the token, not just the address, and if a check
+  fails the Inbox tab says so ("Last check 4:14 PM: the inbox did not accept the token") with
+  Check now, instead of staying quietly empty.
+- **Works before it is set up**, with Back on every screen: notes to the PC wait on the phone until
+  the inbox address is in Settings. Half-written notes and replies survive switching tabs, opening
+  Settings and turning the phone. Every screen scrolls, and with a large font the tabs wrap instead
+  of squeezing Settings.
 - **No Google services:** plain HTTPS, so it works through Keeper's firewall.
 - **Setup over USB:** the address and token can be sent from the PC, so the long token is never
   typed on the phone.
