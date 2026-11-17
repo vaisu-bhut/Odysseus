@@ -1,9 +1,11 @@
 //! Calm Inbox: a small window in the bottom-right corner of the screen that shows messages
-//! sent from the phone. It lives in the tray, starts with Windows, and only one copy runs.
-//! The page in ../src does the talking to the inbox; this side handles the window, the tray,
-//! start-with-Windows, Windows notifications and opening links.
+//! sent from the phone, and the notes written on it. It lives in the tray, starts with Windows,
+//! and only one copy runs. The page in ../src does the talking to the inbox and the notes service;
+//! this side handles the window, the tray, start-with-Windows, Windows notifications, opening
+//! links, and (if you choose a folder) keeping each note there as a file.
 
 use std::fs;
+use std::path::PathBuf;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -88,6 +90,98 @@ fn take_setup_file(app: AppHandle) -> Option<serde_json::Value> {
     serde_json::from_str(&text).ok()
 }
 
+/// Same for the notes service: tools\set-notes.ps1 writes notes-setup.json.
+#[tauri::command]
+fn take_notes_setup_file(app: AppHandle) -> Option<serde_json::Value> {
+    let path = app.path().app_config_dir().ok()?.join("notes-setup.json");
+    let text = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    serde_json::from_str(&text).ok()
+}
+
+// ------------------------------------------------------------------ notes as files
+
+/// The folder chosen in Settings is kept here, on this side, so the page can only ever write
+/// plain file names inside that one folder.
+fn notes_folder_marker(app: &AppHandle) -> Option<PathBuf> {
+    Some(app.path().app_config_dir().ok()?.join("notes-folder.txt"))
+}
+
+fn notes_folder(app: &AppHandle) -> Option<PathBuf> {
+    let text = fs::read_to_string(notes_folder_marker(app)?).ok()?;
+    let path = PathBuf::from(text.trim());
+    if path.is_absolute() && path.is_dir() { Some(path) } else { None }
+}
+
+/// Sets (or, with an empty string, clears) the folder notes are kept in. Returns it as saved.
+#[tauri::command]
+fn set_notes_folder(app: AppHandle, folder: String) -> Result<String, String> {
+    let marker = notes_folder_marker(&app).ok_or("No settings folder.")?;
+    let folder = folder.trim().trim_matches('"');
+    if folder.is_empty() {
+        let _ = fs::remove_file(&marker);
+        return Ok(String::new());
+    }
+    let path = PathBuf::from(folder);
+    if !path.is_absolute() {
+        return Err("Use the full path of a folder, for example C:\\Users\\you\\OneDrive\\Notes".into());
+    }
+    fs::create_dir_all(&path).map_err(|e| format!("That folder cannot be used: {e}"))?;
+    if let Some(dir) = marker.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    fs::write(&marker, path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
+/// A plain .md or .m4a file name: no folders, no "..", nothing Windows forbids in names.
+fn valid_note_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && (name.ends_with(".md") || name.ends_with(".m4a"))
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && !name.chars().any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
+}
+
+/// Writes one note file into the chosen folder. The page sends raw bytes: the file name's length
+/// (4 bytes, big-endian), the name (UTF-8), then the file's contents.
+#[tauri::command]
+fn write_note_file(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let folder = notes_folder(&app).ok_or("No notes folder is set.")?;
+    let tauri::ipc::InvokeBody::Raw(body) = request.body() else {
+        return Err("No file contents.".into());
+    };
+    if body.len() < 4 || body.len() > 30 * 1024 * 1024 {
+        return Err("File missing or too large.".into());
+    }
+    let name_len = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
+    let name = body
+        .get(4..4 + name_len)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .ok_or("Bad file name.")?;
+    if !valid_note_file_name(name) {
+        return Err("Bad file name.".into());
+    }
+    let bytes = &body[4 + name_len..];
+    let part = folder.join(format!("{name}.part"));
+    fs::write(&part, bytes).map_err(|e| e.to_string())?;
+    // Replaces an older copy of the same file in one step.
+    fs::rename(&part, folder.join(&name)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn remove_note_file(app: AppHandle, name: String) -> Result<(), String> {
+    let folder = notes_folder(&app).ok_or("No notes folder is set.")?;
+    if !valid_note_file_name(&name) {
+        return Err("Bad file name.".into());
+    }
+    match fs::remove_file(folder.join(&name)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -137,7 +231,11 @@ pub fn run() {
             notify,
             open_url,
             set_unread,
-            take_setup_file
+            take_setup_file,
+            take_notes_setup_file,
+            set_notes_folder,
+            write_note_file,
+            remove_note_file
         ])
         .setup(|app| {
             enable_autostart_once(app.handle());

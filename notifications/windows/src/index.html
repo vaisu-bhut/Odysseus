@@ -8,9 +8,10 @@
 </head>
 <body>
   <header data-tauri-drag-region>
-    <div class="title" data-tauri-drag-region>
-      <span class="name" data-tauri-drag-region>From your phone</span>
+    <div class="tabs" role="tablist" data-tauri-drag-region>
+      <button id="tab-messages" class="tab" role="tab" aria-selected="true">Messages</button>
       <span id="count" class="count" hidden></span>
+      <button id="tab-notes" class="tab" role="tab" aria-selected="false">Notes</button>
     </div>
     <div class="actions">
       <button id="refresh" class="icon" title="Check now" aria-label="Check now">
@@ -33,6 +34,12 @@
     <p id="empty" class="empty" hidden>Nothing yet. Messages you send from the phone show up here.</p>
   </main>
 
+  <main id="notes" hidden>
+    <div class="search-row"><input id="notes-search" type="search" placeholder="Search notes" spellcheck="false" hidden></div>
+    <ul id="notes-list" class="list"></ul>
+    <p id="notes-empty" class="empty" hidden>No notes yet. Notes written on the phone show up here.</p>
+  </main>
+
   <section id="settings" class="settings" hidden>
     <h2>Settings</h2>
     <label for="url">Inbox address</label>
@@ -41,6 +48,15 @@
     <input id="token" type="password" spellcheck="false" autocomplete="off">
     <label class="check"><input id="autostart" type="checkbox"> Start with Windows</label>
     <label class="check"><input id="notify" type="checkbox" checked> Windows notification for new messages</label>
+
+    <h3>Notes</h3>
+    <label for="notes-url">Notes address</label>
+    <input id="notes-url" type="url" spellcheck="false" placeholder="https://....lambda-url.us-east-1.on.aws">
+    <label for="notes-token">Notes desktop token</label>
+    <input id="notes-token" type="password" spellcheck="false" autocomplete="off">
+    <label for="notes-folder">Also keep each note as a file in this folder (optional)</label>
+    <input id="notes-folder" type="text" spellcheck="false" placeholder="C:\Users\you\OneDrive\Notes">
+
     <p id="settings-msg" class="hint"></p>
     <div class="row">
       <button id="cancel" class="secondary">Back</button>
@@ -50,6 +66,7 @@
 
   <footer id="status">Starting...</footer>
 
+  <script src="notes.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

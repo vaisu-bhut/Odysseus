@@ -1,5 +1,6 @@
-// Calm Inbox page. Checks the inbox every 30 seconds, shows what the phone sent, and lets you
-// copy, open links from, or dismiss each message. Settings live in this window's local storage.
+// Calm Inbox page. Messages tab: checks the inbox every 30 seconds, shows what the phone sent,
+// and lets you copy, open links from, or dismiss each message. Notes tab: see notes.js.
+// Settings live in this window's local storage.
 "use strict";
 
 const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
@@ -31,6 +32,7 @@ let cursor = store.get("cursor", "");
 let loadedOnce = store.get("loadedOnce", false);
 let unseen = new Set(store.get("unseen", []));
 let pinned = store.get("pinned", false);
+let tab = store.get("tab", "messages");     // "messages" or "notes"
 let polling = false;
 let lastOk = 0;
 let lastError = "";
@@ -213,41 +215,69 @@ function render() {
   const count = $("count");
   count.hidden = unseen.size === 0;
   count.textContent = unseen.size + " new";
-
-  const status = $("status");
-  if (!config) {
-    status.textContent = "Add the inbox address and desktop token in Settings.";
-    status.className = "error";
-  } else if (lastError) {
-    status.textContent = lastError;
-    status.className = "error";
-  } else if (lastOk) {
-    status.textContent = "Checked " + timeText(lastOk) + ". Checks every 30 seconds.";
-    status.className = "";
-  } else {
-    status.textContent = "Checking...";
-    status.className = "";
-  }
   $("pin").setAttribute("aria-pressed", String(pinned));
+  renderStatus();
 }
+
+/** The footer: how the tab in front is doing. */
+function renderStatus() {
+  const status = $("status");
+  let line;
+  if (tab === "notes") {
+    line = Notes.statusLine();
+  } else if (!config) {
+    line = { text: "Add the inbox address and desktop token in Settings.", error: true };
+  } else if (lastError) {
+    line = { text: lastError, error: true };
+  } else if (lastOk) {
+    line = { text: "Checked " + timeText(lastOk) + ". Checks every 30 seconds.", error: false };
+  } else {
+    line = { text: "Checking...", error: false };
+  }
+  status.textContent = line.text;
+  status.className = line.error ? "error" : "";
+}
+
+// ------------------------------------------------------------------ tabs
+
+function showTab(name) {
+  tab = name;
+  store.set("tab", tab);
+  $("tab-messages").setAttribute("aria-selected", String(tab === "messages"));
+  $("tab-notes").setAttribute("aria-selected", String(tab === "notes"));
+  if ($("settings").hidden) {
+    $("inbox").hidden = tab !== "messages";
+    $("notes").hidden = tab !== "notes";
+  }
+  if (tab === "notes") {
+    Notes.render();
+    Notes.poll();
+  }
+  renderStatus();
+}
+
+$("tab-messages").addEventListener("click", () => showTab("messages"));
+$("tab-notes").addEventListener("click", () => showTab("notes"));
 
 // ------------------------------------------------------------------ settings
 
 async function openSettings() {
   $("inbox").hidden = true;
+  $("notes").hidden = true;
   $("settings").hidden = false;
   $("url").value = config ? config.url : "";
   $("token").value = config ? config.token : "";
   $("notify").checked = !config || config.notify !== false;
+  Notes.fillSettings();
   $("settings-msg").textContent = "";
   try { $("autostart").checked = await invoke("get_autostart"); } catch { /* leave as is */ }
-  $("cancel").hidden = !config;
+  $("cancel").hidden = !config && !Notes.hasConfig();
   $("url").focus();
 }
 
 function closeSettings() {
   $("settings").hidden = true;
-  $("inbox").hidden = false;
+  showTab(tab);
 }
 
 function problemWith(url, token) {
@@ -282,7 +312,15 @@ async function applySettings(url, token, notify, autostart) {
 }
 
 $("save").addEventListener("click", async () => {
-  const problem = await applySettings($("url").value, $("token").value, $("notify").checked, $("autostart").checked);
+  // Either part may be left empty: the inbox, the notes, or both can be set up.
+  const inboxGiven = $("url").value.trim() || $("token").value.trim();
+  let problem = "";
+  if (inboxGiven || !$("notes-url").value.trim()) {
+    problem = await applySettings($("url").value, $("token").value, $("notify").checked, $("autostart").checked);
+  } else {
+    try { await invoke("set_autostart", { enabled: $("autostart").checked }); } catch { /* not fatal */ }
+  }
+  if (!problem) problem = await Notes.applySettings($("notes-url").value, $("notes-token").value, $("notes-folder").value);
   if (problem) {
     $("settings-msg").textContent = problem;
     return;
@@ -290,12 +328,13 @@ $("save").addEventListener("click", async () => {
   closeSettings();
   render();
   poll();
+  Notes.poll();
 });
 $("cancel").addEventListener("click", closeSettings);
 
 // ------------------------------------------------------------------ header buttons
 
-$("refresh").addEventListener("click", () => poll());
+$("refresh").addEventListener("click", () => (tab === "notes" ? Notes.poll() : poll()));
 $("settings-btn").addEventListener("click", openSettings);
 $("hide").addEventListener("click", () => invoke("hide_window").catch(() => {}));
 $("pin").addEventListener("click", async () => {
@@ -315,21 +354,34 @@ window.addEventListener("focus", () => {
     }, 4000);
   }
   poll();
+  if (tab === "notes") Notes.poll();
 });
-document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  poll();
+  if (tab === "notes") Notes.poll();
+});
 
 // ------------------------------------------------------------------ start
 
 async function start() {
-  // One-time setup file from tools\set-inbox.ps1, so the token never has to be typed.
+  Notes.init();
+  // One-time setup files from tools\set-inbox.ps1 and tools\set-notes.ps1, so tokens are never typed.
   try {
     const setup = await invoke("take_setup_file");
     if (setup && setup.url && setup.token) {
       await applySettings(String(setup.url), String(setup.token), setup.notify !== false, undefined);
     }
   } catch { /* no setup file */ }
+  try {
+    const setup = await invoke("take_notes_setup_file");
+    if (setup && setup.url && setup.token) {
+      await Notes.applySettings(String(setup.url), String(setup.token), String(setup.folder || ""));
+    }
+  } catch { /* no setup file */ }
 
   render();
+  showTab(tab);
   try {
     const s = window.screen;
     await invoke("place_bottom_right", {
@@ -340,8 +392,9 @@ async function start() {
     });
   } catch { /* the window still shows where Windows puts it */ }
   if (pinned) invoke("set_pinned", { pinned: true }).catch(() => {});
-  if (!config) openSettings();
+  if (!config && !Notes.hasConfig()) openSettings();
   poll();
+  Notes.poll();
   setInterval(poll, POLL_MS);
   setInterval(render, 60000); // keep "Checked ..." and dates fresh
 }
