@@ -22,6 +22,8 @@ const Notes = (() => {
   let query = "";
   let audio = null;
   let playingId = "";
+  let loadingId = "";   // asking for the recording's link
+  let playRequest = 0;  // each Play or Stop gets a new number; a late answer for an old one is dropped
   const expanded = new Set();
 
   function init() {
@@ -105,7 +107,7 @@ const Notes = (() => {
         "Cannot reach the notes service right now. Trying again.";
     } finally {
       polling = false;
-      render();
+      renderUnlessReading($("notes-list"), render);
       renderStatus();
     }
   }
@@ -154,7 +156,7 @@ const Notes = (() => {
         row.className = "voice";
         const play = document.createElement("button");
         play.className = "play";
-        play.textContent = playingId === n.id ? "Stop" : "Play";
+        play.textContent = playingId === n.id ? "Stop" : loadingId === n.id ? "Loading..." : "Play";
         play.addEventListener("click", () => playOrStop(n));
         const len = document.createElement("span");
         len.textContent = "Voice note, " + duration(n.audio ? n.audio.durationMs : 0);
@@ -199,6 +201,7 @@ const Notes = (() => {
     const empty = $("notes-empty");
     empty.hidden = shown.length > 0 || !config;
     empty.textContent = all.length ? "No notes match." : "No notes yet. Notes written on the phone show up here.";
+    $("notes-setup").hidden = !!config;
     $("notes-search").hidden = all.length === 0;
   }
 
@@ -211,7 +214,9 @@ const Notes = (() => {
 
   // ------------------------------------------------------------------ playing
 
+  /** Stops whatever plays, and drops any recording still being asked for. */
   function stopAudio() {
+    playRequest++;
     if (audio) {
       audio.pause();
       audio.removeAttribute("src");
@@ -219,27 +224,46 @@ const Notes = (() => {
     }
     audio = null;
     playingId = "";
+    loadingId = "";
   }
 
+  // One recording at a time, and Stop always stops it: a double click, or Play on another note
+  // while the first link is still coming, never leaves a second one playing out of reach.
   async function playOrStop(n) {
-    if (playingId === n.id) {
+    if (playingId === n.id || loadingId === n.id) {
       stopAudio();
       render();
       return;
     }
     stopAudio();
+    const mine = playRequest;
+    loadingId = n.id;
+    render();
     try {
       // A link that works for a few minutes; asked for each time, never stored.
       const data = await api("GET", `/notes/${encodeURIComponent(n.id)}/audio`);
-      audio = new Audio(data.url);
+      if (mine !== playRequest) return;
+      const a = new Audio(data.url);
+      audio = a;
       playingId = n.id;
-      audio.addEventListener("ended", () => {
-        playingId = "";
+      loadingId = "";
+      a.addEventListener("ended", () => {
+        if (audio !== a) return;
+        stopAudio();
         render();
       });
+      // The link ran out or the connection dropped part way: say so instead of showing Stop forever.
+      a.addEventListener("error", () => {
+        if (audio !== a) return;
+        stopAudio();
+        lastError = "The recording stopped playing. Press Play to try again.";
+        render();
+        renderStatus();
+      });
       render();
-      await audio.play();
+      await a.play();
     } catch {
+      if (mine !== playRequest) return;
       stopAudio();
       lastError = "Could not play that recording. Try again.";
       renderStatus();
@@ -358,8 +382,15 @@ const Notes = (() => {
     const problem = problemWith(url, token);
     if (problem) return problem;
     if (!url) {
+      // Both notes fields empty: the Notes tab is turned off. Files already in a folder stay.
+      stopAudio();
       config = null;
+      notes = {};
+      cursor = "";
+      files = {};
+      retry = new Set();
       store.set("notesConfig", null);
+      save();
       return "";
     }
     let saved = "";
@@ -392,5 +423,10 @@ const Notes = (() => {
     return "";
   }
 
-  return { init, poll, render, statusLine, fillSettings, applySettings, hasConfig: () => !!config };
+  /** For checking both parts of Settings before anything is saved. */
+  function problemWithTyped(url, token) {
+    return problemWith(url.trim().replace(/\/+$/, ""), token.trim());
+  }
+
+  return { init, poll, render, statusLine, fillSettings, applySettings, problemWithTyped, hasConfig: () => !!config };
 })();

@@ -32,16 +32,22 @@
   <main id="inbox">
     <ul id="list" class="list"></ul>
     <p id="empty" class="empty" hidden>Nothing yet. Messages you send from the phone show up here.</p>
+    <p id="inbox-setup" class="empty" hidden>Messages from the phone show up here once the inbox is set up.
+      <button class="link-btn inline" data-open-settings>Open Settings</button></p>
   </main>
 
   <main id="notes" hidden>
     <div class="search-row"><input id="notes-search" type="search" placeholder="Search notes" spellcheck="false" hidden></div>
     <ul id="notes-list" class="list"></ul>
     <p id="notes-empty" class="empty" hidden>No notes yet. Notes written on the phone show up here.</p>
+    <p id="notes-setup" class="empty" hidden>Notes written on the phone show up here once the notes service is set up.
+      <button class="link-btn inline" data-open-settings>Open Settings</button></p>
   </main>
 
+  <!-- Enter saves, Escape goes back. Either part can be left empty. -->
   <section id="settings" class="settings" hidden>
     <h2>Settings</h2>
+    <p class="note-hint">Fill in the inbox, the notes, or both. Leave both boxes of a part empty to turn it off.</p>
     <label for="url">Inbox address</label>
     <input id="url" type="url" spellcheck="false" placeholder="https://....lambda-url.us-east-1.on.aws">
     <label for="token">Desktop token</label>

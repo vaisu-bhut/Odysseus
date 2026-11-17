@@ -36,6 +36,7 @@ let tab = store.get("tab", "messages");     // "messages" or "notes"
 let polling = false;
 let lastOk = 0;
 let lastError = "";
+const dismissing = new Set(); // keys being dismissed; a check in the meantime must not bring them back
 
 const $ = (id) => document.getElementById(id);
 const pad13 = (n) => String(Math.max(0, n)).padStart(13, "0");
@@ -70,7 +71,7 @@ async function poll() {
       if (after) q.set("after", after);
       const data = await api("GET", "/messages?" + q.toString());
       for (const m of data.messages) {
-        if (!known.has(m.key)) {
+        if (!known.has(m.key) && !dismissing.has(m.key)) {
           known.add(m.key);
           fresh.push(m);
         }
@@ -97,22 +98,54 @@ async function poll() {
       "Cannot reach the inbox right now. Trying again.";
   } finally {
     polling = false;
-    render();
+    renderUnlessReading($("list"), render);
+    renderStatus();
   }
 }
 
+// Gone from the list at the first click, so a double click cannot send it twice. If the inbox
+// cannot be reached it comes back, with a note in the footer.
 async function dismiss(key) {
+  const removed = messages.find((m) => m.key === key);
+  if (!removed || dismissing.has(key)) return;
+  dismissing.add(key);
+  messages = messages.filter((m) => m.key !== key);
+  const wasUnseen = unseen.delete(key);
+  save();
+  render();
   try {
     await api("DELETE", "/messages/" + encodeURIComponent(key));
-    messages = messages.filter((m) => m.key !== key);
-    unseen.delete(key);
-    save();
-    render();
-  } catch {
-    lastError = "Could not dismiss that message. Try again.";
-    render();
+  } catch (e) {
+    if (e.status !== 404) { // 404: already gone from the inbox, which is what was wanted
+      messages = messages.concat([removed]).sort((a, b) => (a.key < b.key ? 1 : -1));
+      if (wasUnseen) unseen.add(key);
+      lastError = "Could not dismiss that message. Try again.";
+      save();
+      render();
+    }
+  } finally {
+    dismissing.delete(key);
   }
 }
+
+// Redrawing a list drops any text being selected in it for copying. A refresh that comes while
+// text is selected there waits until the selection is gone.
+const waitingRenders = new Map();
+function renderUnlessReading(list, draw) {
+  const sel = window.getSelection();
+  if (sel && !sel.isCollapsed && list.contains(sel.anchorNode)) {
+    waitingRenders.set(list, draw);
+    return;
+  }
+  draw();
+}
+document.addEventListener("selectionchange", () => {
+  const sel = window.getSelection();
+  if (!waitingRenders.size || (sel && !sel.isCollapsed)) return;
+  const draws = [...waitingRenders.values()];
+  waitingRenders.clear();
+  draws.forEach((draw) => draw());
+});
 
 function save() {
   store.set("messages", messages);
@@ -211,6 +244,7 @@ function render() {
     list.append(li);
   }
   $("empty").hidden = messages.length > 0 || !config;
+  $("inbox-setup").hidden = !!config;
 
   const count = $("count");
   count.hidden = unseen.size === 0;
@@ -235,6 +269,7 @@ function renderStatus() {
     line = { text: "Checking...", error: false };
   }
   status.textContent = line.text;
+  status.title = line.text;
   status.className = line.error ? "error" : "";
 }
 
@@ -262,6 +297,8 @@ $("tab-notes").addEventListener("click", () => showTab("notes"));
 // ------------------------------------------------------------------ settings
 
 async function openSettings() {
+  // Already open (the gear clicked again): keep what is typed.
+  if (!$("settings").hidden) return;
   $("inbox").hidden = true;
   $("notes").hidden = true;
   $("settings").hidden = false;
@@ -270,9 +307,9 @@ async function openSettings() {
   $("notify").checked = !config || config.notify !== false;
   Notes.fillSettings();
   $("settings-msg").textContent = "";
-  try { $("autostart").checked = await invoke("get_autostart"); } catch { /* leave as is */ }
-  $("cancel").hidden = !config && !Notes.hasConfig();
+  // Back is always there: with nothing set up, each tab says so and links back here.
   $("url").focus();
+  try { $("autostart").checked = await invoke("get_autostart"); } catch { /* leave as is */ }
 }
 
 function closeSettings() {
@@ -281,7 +318,8 @@ function closeSettings() {
 }
 
 function problemWith(url, token) {
-  if (!url) return "Enter the inbox address.";
+  if (!url && !token) return "";
+  if (!url) return "Enter the inbox address, or leave both inbox fields empty.";
   const local = /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(url);
   if (!url.startsWith("https://") && !local) return "The address must start with https://";
   if (!token) return "Enter the desktop token.";
@@ -293,8 +331,12 @@ async function applySettings(url, token, notify, autostart) {
   token = token.trim();
   const problem = problemWith(url, token);
   if (problem) return problem;
+  if (autostart !== undefined) {
+    try { await invoke("set_autostart", { enabled: autostart }); } catch { /* not fatal */ }
+  }
   const sameInbox = config && config.url === url;
-  config = { url, token, notify };
+  // Both inbox fields empty: the Messages tab is turned off.
+  config = url ? { url, token, notify } : null;
   store.set("config", config);
   if (!sameInbox) {
     // A different inbox: start fresh.
@@ -304,33 +346,57 @@ async function applySettings(url, token, notify, autostart) {
     unseen = new Set();
     save();
   }
-  if (autostart !== undefined) {
-    try { await invoke("set_autostart", { enabled: autostart }); } catch { /* not fatal */ }
-  }
   lastError = "";
   return "";
 }
 
-$("save").addEventListener("click", async () => {
-  // Either part may be left empty: the inbox, the notes, or both can be set up.
-  const inboxGiven = $("url").value.trim() || $("token").value.trim();
-  let problem = "";
-  if (inboxGiven || !$("notes-url").value.trim()) {
-    problem = await applySettings($("url").value, $("token").value, $("notify").checked, $("autostart").checked);
-  } else {
-    try { await invoke("set_autostart", { enabled: $("autostart").checked }); } catch { /* not fatal */ }
-  }
-  if (!problem) problem = await Notes.applySettings($("notes-url").value, $("notes-token").value, $("notes-folder").value);
+let saving = false;
+
+// Either part may be left empty: the inbox, the notes, or both can be set up. Both parts are
+// checked before anything is saved, so a mistake in one never half-saves the other.
+async function saveSettings() {
+  if (saving) return;
+  const url = $("url").value.trim().replace(/\/+$/, "");
+  const token = $("token").value.trim();
+  const problem = problemWith(url, token) || Notes.problemWithTyped($("notes-url").value, $("notes-token").value);
   if (problem) {
     $("settings-msg").textContent = problem;
     return;
+  }
+  saving = true;
+  $("save").disabled = true;
+  $("settings-msg").textContent = "Saving...";
+  try {
+    // The notes folder is the one thing that can still fail (a folder that cannot be made), so it goes first.
+    const notesProblem = await Notes.applySettings($("notes-url").value, $("notes-token").value, $("notes-folder").value);
+    if (notesProblem) {
+      $("settings-msg").textContent = notesProblem;
+      return;
+    }
+    await applySettings(url, token, $("notify").checked, $("autostart").checked);
+  } finally {
+    saving = false;
+    $("save").disabled = false;
   }
   closeSettings();
   render();
   poll();
   Notes.poll();
-});
+}
+
+$("save").addEventListener("click", saveSettings);
 $("cancel").addEventListener("click", closeSettings);
+// Enter in a box saves; Escape goes back without saving.
+$("settings").addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") {
+    ev.preventDefault();
+    closeSettings();
+  } else if (ev.key === "Enter" && ev.target.tagName === "INPUT" && ev.target.type !== "checkbox") {
+    ev.preventDefault();
+    saveSettings();
+  }
+});
+document.querySelectorAll("[data-open-settings]").forEach((b) => b.addEventListener("click", openSettings));
 
 // ------------------------------------------------------------------ header buttons
 
@@ -396,7 +462,12 @@ async function start() {
   poll();
   Notes.poll();
   setInterval(poll, POLL_MS);
-  setInterval(render, 60000); // keep "Checked ..." and dates fresh
+  // Keep "Checked ..." and dates fresh, without dropping text being selected.
+  setInterval(() => {
+    renderUnlessReading($("list"), render);
+    if (tab === "notes") renderUnlessReading($("notes-list"), Notes.render);
+    renderStatus();
+  }, 60000);
 }
 
 start();
