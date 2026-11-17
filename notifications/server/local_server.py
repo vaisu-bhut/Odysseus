@@ -32,12 +32,25 @@ CORS_ORIGINS = {"http://tauri.localhost", "tauri://localhost", "http://localhost
 def dev_tokens() -> dict:
     os.makedirs(LOCAL, exist_ok=True)
     path = os.path.join(LOCAL, "dev-tokens.json")
-    if not os.path.exists(path):
-        tokens = {"phone": secrets.token_urlsafe(32), "desktop": secrets.token_urlsafe(32)}
+    tokens = {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            tokens = json.load(f)
+    missing = [name for name in SCOPES if name not in tokens]
+    if missing:
+        for name in missing:
+            tokens[name] = secrets.token_urlsafe(32)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(tokens, f, indent=1)
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
+    return tokens
+
+
+# Same scopes as tools/new_tokens.py uses for the real inbox.
+SCOPES = {
+    "phone": ["send", "inbox", "reply"],
+    "desktop": ["read", "manage"],
+    "messages": ["deliver", "outbox"],
+}
 
 
 def main() -> None:
@@ -48,8 +61,8 @@ def main() -> None:
 
     plain = dev_tokens()
     tokens = {
-        hashlib.sha256(plain["phone"].encode()).hexdigest(): {"device": "phone", "scopes": ["send"]},
-        hashlib.sha256(plain["desktop"].encode()).hexdigest(): {"device": "desktop", "scopes": ["read", "manage"]},
+        hashlib.sha256(plain[name].encode()).hexdigest(): {"device": name, "scopes": scopes}
+        for name, scopes in SCOPES.items()
     }
     app = App(FileStore(os.path.join(LOCAL, "inbox.json")), tokens)
 

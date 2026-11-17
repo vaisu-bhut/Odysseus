@@ -162,7 +162,7 @@ class InboxTests(unittest.TestCase):
 
     def test_server_errors_do_not_leak_details(self):
         class Broken(FileStore):
-            def list_after(self, after, limit):
+            def list_after(self, after, limit, box="inbox"):
                 raise RuntimeError("database password is hunter2")
 
         app = App(Broken(None), TOKENS, clock=self.clock)

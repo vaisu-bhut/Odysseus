@@ -1,0 +1,198 @@
+"""Tests for the world -> phone direction: delivery, the phone's inbox, and replies.
+Run from the server folder:  python -m unittest discover -s tests -v"""
+
+import hashlib
+import json
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from handler import App  # noqa: E402
+from store import FileStore  # noqa: E402
+
+PHONE = "phone-token-two-way-0001"
+DESK = "desk-token-two-way-0002"
+SERVICE = "service-token-two-way-0003"
+TOKENS = {
+    hashlib.sha256(PHONE.encode()).hexdigest(): {"device": "phone", "scopes": ["send", "inbox", "reply"]},
+    hashlib.sha256(DESK.encode()).hexdigest(): {"device": "desktop", "scopes": ["read", "manage"]},
+    hashlib.sha256(SERVICE.encode()).hexdigest(): {"device": "messages", "scopes": ["deliver", "outbox"]},
+}
+
+
+class Clock:
+    def __init__(self, t=1_800_000_000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def event(method, path, token=None, body=None, query=None):
+    return {
+        "rawPath": path,
+        "requestContext": {"http": {"method": method}},
+        "headers": {"Authorization": f"Bearer {token}"} if token else {},
+        "queryStringParameters": query,
+        "body": json.dumps(body) if isinstance(body, (dict, list)) else body,
+    }
+
+
+def slack_message(msg_id="slack-Ev000001", text="Can you look at the deck?", priority="now", ref=True):
+    body = {
+        "id": msg_id,
+        "platform": "slack",
+        "chat": "Direct message",
+        "sender": "Priya",
+        "text": text,
+        "sentAt": 1_799_999_990_000,
+        "priority": priority,
+    }
+    if ref:
+        body["ref"] = {"channel": "D123", "ts": "1799999990.000100"}
+    return body
+
+
+class TwoWayTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = Clock()
+        self.app = App(FileStore(None), TOKENS, ttl_days=30, clock=self.clock)
+
+    def call(self, *args, **kwargs):
+        r = self.app.handle(event(*args, **kwargs))
+        return r["statusCode"], (json.loads(r["body"]) if r["body"] else None)
+
+    def deliver(self, **kwargs):
+        return self.call("POST", "/deliver", SERVICE, slack_message(**kwargs))
+
+    # ---------------------------------------------------------------- delivery
+
+    def test_delivered_message_reaches_the_phone_without_its_reply_reference(self):
+        status, body = self.deliver()
+        self.assertEqual(status, 201)
+        status, page = self.call("GET", "/incoming", PHONE)
+        self.assertEqual(status, 200)
+        [msg] = page["messages"]
+        self.assertEqual((msg["platform"], msg["sender"], msg["priority"]), ("slack", "Priya", "now"))
+        self.assertTrue(msg["canReply"])
+        self.assertNotIn("ref", msg)
+
+    def test_same_message_delivered_twice_is_stored_once(self):
+        self.deliver()
+        self.clock.t += 3
+        status, _ = self.deliver()
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.call("GET", "/incoming", PHONE)[1]["messages"]), 1)
+
+    def test_delivery_validation(self):
+        bad = [
+            {"platform": "Slack!"},
+            {"priority": "urgent"},
+            {"sender": ""},
+            {"text": ""},
+            {"sentAt": "now"},
+            {"ref": "not an object"},
+            {"ref": {"x": "y" * 3000}},
+            {"url": "http://insecure.example"},
+        ]
+        for change in bad:
+            body = {**slack_message(), **change}
+            status, _ = self.call("POST", "/deliver", SERVICE, body)
+            self.assertEqual(status, 400, change)
+
+    def test_phone_and_pc_inboxes_stay_separate(self):
+        self.deliver()
+        self.call("POST", "/messages", PHONE, {"id": "note-0000001", "text": "note to PC", "createdAt": 1})
+        pc = self.call("GET", "/messages", DESK)[1]["messages"]
+        phone = self.call("GET", "/incoming", PHONE)[1]["messages"]
+        self.assertEqual([m["text"] for m in pc], ["note to PC"])
+        self.assertEqual([m["platform"] for m in phone], ["slack"])
+
+    # ---------------------------------------------------------------- scopes
+
+    def test_each_token_only_does_its_job(self):
+        self.assertEqual(self.call("POST", "/deliver", PHONE, slack_message())[0], 403)
+        self.assertEqual(self.call("POST", "/deliver", DESK, slack_message())[0], 403)
+        self.assertEqual(self.call("GET", "/incoming", DESK)[0], 403)
+        self.assertEqual(self.call("GET", "/incoming", SERVICE)[0], 403)
+        self.assertEqual(self.call("GET", "/replies/pending", PHONE)[0], 403)
+        self.assertEqual(self.call("POST", "/replies", SERVICE, {"id": "r-0000001", "messageKey": "x", "text": "x"})[0], 403)
+
+    # ---------------------------------------------------------------- replies
+
+    def test_reply_round_trip(self):
+        key = self.deliver()[1]["message"]["key"]
+        status, body = self.call("POST", "/replies", PHONE, {"id": "reply-000001", "messageKey": key, "text": "On it"})
+        self.assertEqual(status, 201)
+        self.assertEqual(body["reply"]["status"], "pending")
+
+        pending = self.call("GET", "/replies/pending", SERVICE)[1]["replies"]
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["ref"], {"channel": "D123", "ts": "1799999990.000100"})
+        self.assertEqual(pending[0]["platform"], "slack")
+
+        rkey = pending[0]["key"]
+        self.assertEqual(self.call("POST", f"/replies/{rkey}/result", SERVICE, {"ok": True})[0], 200)
+        self.assertEqual(self.call("GET", "/replies/pending", SERVICE)[1]["replies"], [])
+        mine = self.call("GET", "/replies", PHONE)[1]["replies"]
+        self.assertEqual(mine[0]["status"], "sent")
+        self.assertNotIn("ref", mine[0])
+
+    def test_reply_resent_with_same_id_is_stored_once(self):
+        key = self.deliver()[1]["message"]["key"]
+        body = {"id": "reply-000001", "messageKey": key, "text": "On it"}
+        self.call("POST", "/replies", PHONE, body)
+        self.clock.t += 2
+        status, _ = self.call("POST", "/replies", PHONE, body)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.call("GET", "/replies/pending", SERVICE)[1]["replies"]), 1)
+
+    def test_temporary_failures_retry_then_give_up(self):
+        key = self.deliver()[1]["message"]["key"]
+        self.call("POST", "/replies", PHONE, {"id": "reply-000001", "messageKey": key, "text": "On it"})
+        rkey = self.call("GET", "/replies/pending", SERVICE)[1]["replies"][0]["key"]
+        for _ in range(4):
+            self.call("POST", f"/replies/{rkey}/result", SERVICE, {"ok": False, "retry": True, "error": "Slack is busy"})
+            self.assertEqual(len(self.call("GET", "/replies/pending", SERVICE)[1]["replies"]), 1)
+        self.call("POST", f"/replies/{rkey}/result", SERVICE, {"ok": False, "retry": True, "error": "Slack is busy"})
+        mine = self.call("GET", "/replies", PHONE)[1]["replies"][0]
+        self.assertEqual((mine["status"], mine["error"]), ("failed", "Slack is busy"))
+
+    def test_permanent_failure_and_double_report(self):
+        key = self.deliver()[1]["message"]["key"]
+        self.call("POST", "/replies", PHONE, {"id": "reply-000001", "messageKey": key, "text": "On it"})
+        rkey = self.call("GET", "/replies/pending", SERVICE)[1]["replies"][0]["key"]
+        self.call("POST", f"/replies/{rkey}/result", SERVICE, {"ok": False, "error": "channel_not_found"})
+        # A late "ok" for a reply already marked failed does not change it.
+        _, body = self.call("POST", f"/replies/{rkey}/result", SERVICE, {"ok": True})
+        self.assertEqual(body["reply"]["status"], "failed")
+
+    def test_reply_needs_a_live_answerable_message(self):
+        no_ref = self.deliver(msg_id="gmail-00000001", ref=False)[1]["message"]["key"]
+        self.assertEqual(self.call("POST", "/replies", PHONE, {"id": "reply-000001", "messageKey": no_ref, "text": "x"})[0], 400)
+        missing = "1800000000000_nothere-01"
+        self.assertEqual(self.call("POST", "/replies", PHONE, {"id": "reply-000002", "messageKey": missing, "text": "x"})[0], 404)
+        key = self.deliver()[1]["message"]["key"]
+        self.clock.t += 31 * 86400
+        self.assertEqual(self.call("POST", "/replies", PHONE, {"id": "reply-000003", "messageKey": key, "text": "x"})[0], 404)
+
+    def test_result_for_unknown_reply(self):
+        self.assertEqual(self.call("POST", "/replies/1800000000000_unknown-01/result", SERVICE, {"ok": True})[0], 404)
+
+    def test_old_single_box_files_still_load(self):
+        import tempfile
+
+        path = os.path.join(tempfile.mkdtemp(), "inbox.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"messages": [{"key": "1800000000000_old-0000001", "id": "old-0000001", "text": "kept",
+                                      "createdAt": 1, "receivedAt": 1, "device": "phone",
+                                      "expiresAt": 9_999_999_999}], "ids": {"old-0000001": "1800000000000_old-0000001"}}, f)
+        app = App(FileStore(path), TOKENS, clock=self.clock)
+        listed = json.loads(app.handle(event("GET", "/messages", DESK))["body"])
+        self.assertEqual([m["text"] for m in listed["messages"]], ["kept"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5,18 +5,31 @@ table. Code in `src/`, AWS setup in `terraform/`, tests in `tests/`.
 
 ## API
 
+Phone to PC:
+
 | Request | Token scope | What it does |
 |---|---|---|
 | `GET /health` | none | `{"ok": true}` |
-| `POST /messages` `{"id", "text", "createdAt"}` | send (phone) | Stores a message. Sending the same `id` again stores nothing new, so the phone can retry safely. |
-| `GET /messages?after=<cursor>&limit=<1-100>` | read (PC) | Messages received after the cursor, oldest first, plus the next cursor. |
-| `DELETE /messages/<key>` | manage (PC) | Dismisses one message. |
+| `POST /messages` `{"id", "text", "createdAt"}` | send (phone) | Stores a note. Sending the same `id` again stores nothing new, so the phone can retry safely. |
+| `GET /messages?after=<cursor>&limit=<1-100>` | read (PC) | Notes received after the cursor, oldest first, plus the next cursor. |
+| `DELETE /messages/<key>` | manage (PC) | Dismisses one note. |
 
-Every request except `/health` needs `Authorization: Bearer <token>`. Messages are sorted by
-the time the server received them, so one written offline hours ago still shows up as new on
-the PC.
+Gmail, Slack and others to the phone:
 
-Limits: text up to 2,000 characters, body up to 8 KB. Messages are kept 30 days.
+| Request | Token scope | What it does |
+|---|---|---|
+| `POST /deliver` `{"id", "platform", "chat", "sender", "text", "sentAt", "priority", "ref"}` | deliver (messages service) | Stores a message for the phone. `priority` is `now` or `later`; `ref` is what is needed to reply and never leaves the server. |
+| `GET /incoming?after=&limit=` | inbox (phone) | Messages for the phone, oldest first, with `canReply`. |
+| `POST /replies` `{"id", "messageKey", "text"}` | reply (phone) | A reply to one of those messages. |
+| `GET /replies?after=&limit=` | reply (phone) | The phone's replies and whether each was sent. |
+| `GET /replies/pending` | outbox (messages service) | Replies waiting to be sent, with their `ref`. |
+| `POST /replies/<key>/result` `{"ok", "error", "retry"}` | outbox (messages service) | Sent, failed, or try again later (up to 5 tries). |
+
+Every request except `/health` needs `Authorization: Bearer <token>`. Records are sorted by the
+time the server received them, so a note written offline hours ago still shows up as new on the
+PC. Every `id` is stored once, so retries never duplicate anything.
+
+Limits: text up to 2,000 characters, body up to 8 KB, `ref` up to 2 KB. Everything is kept 30 days.
 
 ## Test
 
@@ -24,8 +37,11 @@ Limits: text up to 2,000 characters, body up to 8 KB. Messages are kept 30 days.
 python -m unittest discover -s tests -v
 ```
 
-17 tests: tokens and scopes, sending, retries, cursors and paging, offline-queued messages,
-expiry, dismissing, bad input, and no internal details in error replies.
+29 tests. Notes: tokens and scopes, sending, retries, cursors and paging, offline-queued notes,
+expiry, dismissing, bad input, no internal details in error replies. Two-way: delivery and
+duplicates, the reply reference staying on the server, separate phone and PC inboxes, each
+token limited to its job, the full reply round trip, retries then giving up, permanent failures,
+replies to messages that cannot be answered or have expired, and old data files still loading.
 
 Local server (same code, data in `.local/inbox.json`, test tokens in `.local/dev-tokens.json`):
 
@@ -52,20 +68,21 @@ terraform init
 terraform apply
 ```
 
-`new_tokens.py` prints the phone token and the desktop token **once** and writes only their
+`new_tokens.py` prints the phone, desktop and messages tokens **once** and writes only their
 hashes to `terraform/tokens.auto.tfvars`. `terraform apply` prints `inbox_url`: give it, with
-the right token, to the phone and the PC.
+the right token, to the phone, the PC and the messages service.
 
 To get an email if the AWS bill ever passes $1 in a month, add `alert_email = "you@example.com"`
 to a `terraform.tfvars` file before `apply`.
 
-To change the tokens: run `new_tokens.py` again, `terraform apply`, and update both devices.
+To change the tokens: run `new_tokens.py` again, `terraform apply`, and update every device.
 
 ## Cost
 
-At 50 messages a day with the PC checking every 30 seconds around the clock: about 90,000 Lambda
-requests and a few thousand DynamoDB writes a month. Lambda's always-free allowance is 1 million
-requests; DynamoDB's is 25 GB plus 25 provisioned read and write units. The table uses
+At 50 notes a day with the PC checking every 30 seconds around the clock, plus the phone checking
+every 15 minutes and the messages service delivering mail and Slack messages: roughly 100,000
+Lambda requests and a few thousand DynamoDB writes a month. Lambda's always-free allowance is
+1 million requests; DynamoDB's is 25 GB plus 25 provisioned read and write units. The table uses
 provisioned capacity (1 read, 1 write unit) because on-demand tables are billed from the first
 request. Logs are kept 7 days.
 
@@ -76,6 +93,6 @@ src/handler.py        the API (also used by local_server.py)
 src/store.py          DynamoDB storage, and a JSON-file store for local testing
 tests/                unit tests
 local_server.py       runs the API on this PC
-tools/new_tokens.py   makes the two tokens
+tools/new_tokens.py   makes the three tokens
 terraform/            the AWS setup
 ```
