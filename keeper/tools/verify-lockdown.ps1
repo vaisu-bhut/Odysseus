@@ -233,6 +233,13 @@ $locLine = @($report.lines | Where-Object { $_.area -eq 'Radios' -and $_.item -e
 if ($locLine -and $locLine.detail -match '^On') { Check 'Location is really on' ($locMode -ne '0') "location_mode=$locMode" }
 elseif ($locLine) { Check 'Location is off as the policy asks' ($locMode -eq '0') "location_mode=$locMode" }
 
+# ------------------------------------------------------------------ animations
+$animLine = @($report.lines | Where-Object { $_.area -eq 'Animations' }) | Select-Object -First 1
+if ($animLine -and $animLine.item -ne 'Left as the phone has them') {
+    $scales = foreach ($k in 'window_animation_scale', 'transition_animation_scale', 'animator_duration_scale') { (Sh "settings get global $k").Trim() }
+    Check 'Animations off everywhere (all three speeds 0)' (@($scales | Where-Object { $_ -notin '0', '0.0' }).Count -eq 0) ("scales: " + ($scales -join ', '))
+}
+
 # ------------------------------------------------------------------ permissions
 function Granted([string]$pkg, [string]$perm) {
     $d = Sh "dumpsys package $pkg"

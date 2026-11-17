@@ -9,6 +9,9 @@
   "lockTask": true,
   "grayscaleIcons": true,
 
+  "_animations": "false = Android's animations are off for the whole phone: every screen opens and closes at once, in every app. Needs one command from the PC during setup (see the README).",
+  "animations": false,
+
   "_radios": "false = forced off and locked; true = left as the phone has it. wifi \"saved\" = on, for networks joined from Admin (PIN) only; nobody can add or change a network otherwise, and only the two internet apps get through on any network. bluetooth \"safe-list\" = on, for devices paired from Admin (PIN) only; pairing, file sharing and Bluetooth settings are locked, and if anything else connects Bluetooth switches off. NFC is allowed; payment apps stay hidden unless added under apps.",
   "radios": {
     "wifi": "saved",

@@ -15,6 +15,11 @@
     <uses-permission
         android:name="android.permission.USE_EXACT_ALARM"
         tools:ignore="ExactAlarm" />
+    <!-- Animations off for the whole phone (instant screens). Given once from the PC with
+         adb shell pm grant; without it Keeper says so in its report and changes nothing. -->
+    <uses-permission
+        android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
     <!-- Needed to see every installed package so anything not on the list can be hidden. -->
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"

@@ -86,6 +86,8 @@ data class Policy(
     val debugMode: Boolean,
     val lockTask: Boolean,
     val grayscaleIcons: Boolean,
+    /** false: Android's animations are switched off for the whole phone (instant screens). */
+    val animations: Boolean,
     val radios: Radios,
     val usb: Usb,
     val apps: List<AppRule>,
@@ -111,6 +113,7 @@ object PolicyParser {
             debugMode = root.optBoolean("debugMode", true),
             lockTask = root.optBoolean("lockTask", true),
             grayscaleIcons = root.optBoolean("grayscaleIcons", true),
+            animations = root.optBoolean("animations", false),
             radios = Radios(
                 wifi = when (val v = radios.opt("wifi")) {
                     true -> WifiMode.ALLOWED

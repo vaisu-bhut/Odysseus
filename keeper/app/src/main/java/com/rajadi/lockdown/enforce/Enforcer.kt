@@ -115,6 +115,7 @@ class Enforcer(context: Context) {
                 )
             }
         }
+        step(report, "Animations") { applyAnimations(policy, report) }
         // Each radio is its own step, so one failing cannot leave the next one unapplied.
         step(report, "Radios") { applyWifi(policy, state, report) }
         step(report, "Radios") { applyBluetooth(policy, state, report) }
@@ -213,12 +214,41 @@ class Enforcer(context: Context) {
             dpm.setSystemUpdatePolicy(admin, null)
             report.ok("System updates", "Normal")
         }
+        step(report, "Animations") {
+            if (canWriteSystemSettings()) {
+                ANIMATION_KEYS.forEach { runCatching { Settings.Global.putFloat(ctx.contentResolver, it, 1f) } }
+                report.ok("Animations", "Back to normal")
+            }
+        }
         step(report, "Device owner") {
             @Suppress("DEPRECATION")
             dpm.clearDeviceOwnerApp(self)
             report.ok("Device owner", "Removed", "Keeper can now be uninstalled like any app.")
         }
         return report
+    }
+
+    // ------------------------------------------------------------- animations
+
+    /** Granted once from the PC (adb shell pm grant ...); a device owner cannot grant it to itself. */
+    private fun canWriteSystemSettings(): Boolean =
+        ctx.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
+
+    /** Android's three animation speeds at zero: screens, transitions and in-app motion are instant everywhere. */
+    private fun applyAnimations(policy: Policy, report: Report) {
+        if (policy.animations) return report.ok("Animations", "Left as the phone has them")
+        if (canWriteSystemSettings()) {
+            ANIMATION_KEYS.forEach { runCatching { Settings.Global.putFloat(ctx.contentResolver, it, 0f) } }
+        }
+        val off = ANIMATION_KEYS.all { Settings.Global.getFloat(ctx.contentResolver, it, 1f) == 0f }
+        if (off) {
+            report.ok("Animations", "Off everywhere", "Screens open and close at once, in every app.")
+        } else {
+            report.warn(
+                "Animations", "Still on",
+                "Keeper needs one permission, given from the PC: adb shell pm grant $self android.permission.WRITE_SECURE_SETTINGS",
+            )
+        }
     }
 
     // ---------------------------------------------------------------- radios
@@ -790,5 +820,10 @@ class Enforcer(context: Context) {
         val LOCATION_KEYS = listOf("no_config_location")
         // Charging and USB-C headphones keep working; only files are blocked.
         val USB_KEYS = listOf("no_usb_file_transfer", "no_physical_media")
+        val ANIMATION_KEYS = listOf(
+            Settings.Global.WINDOW_ANIMATION_SCALE,
+            Settings.Global.TRANSITION_ANIMATION_SCALE,
+            Settings.Global.ANIMATOR_DURATION_SCALE,
+        )
     }
 }

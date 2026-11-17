@@ -99,7 +99,8 @@ class HomeActivity : ComponentActivity() {
     }
 
     // Re-reads state when a pass or a removal finishes, even if it was started from adb or a broadcast.
-    private val onKeeperChanged: () -> Unit = { refresh() }
+    // Only then is the list of apps built again; pressing Home just shows the one already made.
+    private val onKeeperChanged: () -> Unit = { refresh(rebuildTiles = true) }
 
     override fun onStart() {
         super.onStart()
@@ -113,10 +114,10 @@ class HomeActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        refresh()
+        refresh(rebuildTiles = false)
     }
 
-    private fun refresh() {
+    private fun refresh(rebuildTiles: Boolean) {
         val enforcer = Enforcer(this)
         val state = KeeperState(this)
         val policy = PolicyStore.get(this)
@@ -133,15 +134,9 @@ class HomeActivity : ComponentActivity() {
         when (mode) {
             Mode.READY -> review = enforcer.resolve(policy).map { ReviewRow(it.rule.label, it.pkg, it.rule.internet, it.sharedWith) }
             Mode.LOCKED -> {
-                tiles = enforcer.resolve(policy)
-                    // A role that shares its app with an earlier role (dialer and contacts in one app) gets no second tile.
-                    .filter { it.rule.showOnHome && it.pkg != null && it.sharedWith == null }
-                    .mapNotNull { app ->
-                        val pkg = app.pkg ?: return@mapNotNull null
-                        if (packageManager.getLaunchIntentForPackage(pkg) == null) return@mapNotNull null
-                        Tile(app.rule.label, pkg, loadIcon(pkg), app.rule.internet)
-                    }
-                    .distinctBy { it.pkg }
+                val ready = cachedTiles
+                if (ready != null) tiles = ready
+                if (ready == null || rebuildTiles) buildTilesInBackground()
                 startKioskIfAllowed()
                 // A light safety net: re-check the whole phone at most every six hours, and at once
                 // when an Admin maintenance window is past its time (in case its alarm was late).
@@ -159,7 +154,27 @@ class HomeActivity : ComponentActivity() {
         KeeperState(this).locked = true
         Keeper.applyAsync(this, "first lock") {
             working = false
-            refresh()
+            refresh(rebuildTiles = true)
+        }
+    }
+
+    /** Looks the apps and their icons up off the main thread, then shows and keeps the result. */
+    private fun buildTilesInBackground() {
+        val app = applicationContext
+        tileWorker.execute {
+            val pm = app.packageManager
+            val built = Enforcer(app).resolve(PolicyStore.get(app))
+                // A role that shares its app with an earlier role (dialer and contacts in one app) gets no second tile.
+                .filter { it.rule.showOnHome && it.pkg != null && it.sharedWith == null }
+                .mapNotNull { resolved ->
+                    val pkg = resolved.pkg ?: return@mapNotNull null
+                    if (pm.getLaunchIntentForPackage(pkg) == null) return@mapNotNull null
+                    val icon = runCatching { pm.getApplicationIcon(pkg).toBitmap(96, 96).asImageBitmap() }.getOrNull()
+                    Tile(resolved.rule.label, pkg, icon, resolved.rule.internet)
+                }
+                .distinctBy { it.pkg }
+            cachedTiles = built
+            runOnUiThread { tiles = built }
         }
     }
 
@@ -177,11 +192,14 @@ class HomeActivity : ComponentActivity() {
         runCatching { startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
     }
 
-    private fun loadIcon(pkg: String): ImageBitmap? =
-        runCatching { packageManager.getApplicationIcon(pkg).toBitmap(96, 96).asImageBitmap() }.getOrNull()
-
     private companion object {
         const val SIX_HOURS = 6 * 60 * 60 * 1000L
+
+        /** The home screen's apps, kept while Keeper's process lives (it is the home screen, so: always). */
+        @Volatile
+        var cachedTiles: List<Tile>? = null
+        val tileWorker: java.util.concurrent.ExecutorService =
+            java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "keeper-home") }
     }
 }
 

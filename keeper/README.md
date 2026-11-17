@@ -99,6 +99,19 @@ let it sync, then **Build > Build APK(s)**. The APK lands in `app/build/outputs/
 The library versions in `gradle/libs.versions.toml` are checked on the first sync. If Android Studio
 offers newer ones, accept them.
 
+**For the real phone, use the release build** (`gradlew.bat assembleRelease`, APK in
+`app/build/outputs/apk/release/`). It is optimized and shrunk by R8, and its screens run several
+times faster than the debug build's. It is signed with this PC's key
+(`%USERPROFILE%\.android\debug.keystore`), the same as the debug build, so either one installs
+over the other in place. **Back up that key file:** Keeper can only ever be updated with the key it
+was first installed with. The check script needs the debug build (it reads Keeper's report through
+`run-as`).
+
+**No motion:** Keeper sets Android's three animation speeds to zero for the whole phone, so every
+screen opens and closes at once, in every app; its own screens have no ripples or scroll stretch
+either. This needs one permission from the PC (setup step 5). Set `"animations": true` in
+`policy.json` to leave the phone's own setting alone.
+
 ## Set up the test phone (Galaxy F22)
 
 1. **Back up anything you need, then factory reset** (or remove every account: Google, Samsung).
@@ -126,6 +139,12 @@ offers newer ones, accept them.
    ```
    If the first attempt failed, Keeper is left as a plain admin. Uninstall and reinstall Keeper
    before trying again.
+
+   Then let Keeper switch off animations for the whole phone (a device owner cannot give itself
+   this permission):
+   ```
+   adb shell pm grant com.rajadi.lockdown android.permission.WRITE_SECURE_SETTINGS
+   ```
 6. If Maps needs a Google account, sign in now. Then download the offline map areas in Maps.
 7. Open Keeper. It lists which apps it found. Tap **Lock this phone**.
 8. Long-press the clock to open Admin and create the Admin PIN. Read the report.
