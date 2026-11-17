@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import html
+import json
 import re
 import time
 from email.message import EmailMessage
@@ -16,6 +17,12 @@ import net
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 API = "https://gmail.googleapis.com/gmail/v1/users/me/"
 HEADERS = ["From", "Subject", "Message-ID", "Reply-To", "List-Unsubscribe", "List-Id", "Precedence", "References"]
+# Several Gmail accounts can be connected. The first one is "main"; the others get a short
+# label of your choice ("work", "school"), used in secret names and message ids.
+MAIN_ACCOUNT = "main"
+ACCOUNT_RE = re.compile(r"^[a-z0-9]{1,16}$")
+# The inbox keeps a reply reference of up to 2,048 characters of JSON; stay under it.
+MAX_REF = 1900
 
 
 class HistoryGone(Exception):
@@ -45,9 +52,11 @@ class GmailApi:
     def profile(self) -> dict:
         return net.request("GET", API + "profile", headers=self._headers())
 
-    def new_message_ids(self, start_history_id: str) -> tuple[list[str], str]:
-        """Ids of mail added to the inbox since start_history_id, and the history id to continue from."""
-        ids: list[str] = []
+    def new_message_ids(self, start_history_id: str) -> tuple[list[tuple[str, str]], str]:
+        """Mail added to the inbox since start_history_id, oldest first, as (message id, history id
+        of that change), and the history id to continue from once all of it is handled."""
+        found: list[tuple[str, str]] = []
+        seen: set[str] = set()
         latest = start_history_id
         page = ""
         while True:
@@ -64,12 +73,13 @@ class GmailApi:
                 for added in record.get("messagesAdded", []) or []:
                     msg = added.get("message", {})
                     labels = msg.get("labelIds", [])
-                    if "INBOX" in labels and "SENT" not in labels and "DRAFT" not in labels and msg.get("id") not in ids:
-                        ids.append(msg["id"])
+                    if "INBOX" in labels and "SENT" not in labels and "DRAFT" not in labels and msg.get("id") not in seen:
+                        seen.add(msg["id"])
+                        found.append((msg["id"], str(record.get("id", ""))))
             latest = reply.get("historyId", latest)
             page = reply.get("nextPageToken", "")
             if not page:
-                return ids, str(latest)
+                return found, str(latest)
 
     def get_message(self, message_id: str) -> dict:
         query = "&".join("metadataHeaders=" + h for h in HEADERS)
@@ -109,17 +119,36 @@ def summary(headers: dict, snippet: str) -> str:
     return f"{subject}\n{preview}" if preview else subject
 
 
-def reply_ref(message: dict, headers: dict) -> dict:
-    """What is needed later to answer in the same thread. Stays on the server, never on the phone."""
+def reply_ref(message: dict, headers: dict, account: str = MAIN_ACCOUNT) -> dict:
+    """What is needed later to answer in the same thread. Stays on the server, never on the phone.
+
+    Long mail threads carry a References header that can run to several kilobytes. Only the
+    first and the most recent ids are kept (what RFC 5322 suggests when shortening it), so the
+    reference always fits in the inbox; Gmail threads the reply by threadId and In-Reply-To."""
     reply_to = headers.get("reply-to") or headers.get("from", "")
     addresses = [a for _, a in getaddresses([reply_to]) if a]
-    return {
-        "threadId": message.get("threadId", ""),
-        "messageId": headers.get("message-id", ""),
-        "references": headers.get("references", ""),
-        "to": addresses[0] if addresses else "",
+    ref = {
+        "threadId": message.get("threadId", "")[:100],
+        "messageId": headers.get("message-id", "")[:300],
+        "references": "",
+        "to": (addresses[0] if addresses else "")[:320],
         "subject": headers.get("subject", ""),
     }
+    if account != MAIN_ACCOUNT:
+        ref["account"] = account
+    ids = headers.get("references", "").split()
+    while ids:
+        ref["references"] = " ".join(ids)
+        if len(json.dumps(ref)) <= MAX_REF:
+            break
+        # Drop the second-oldest id: keep the first one (the thread's start) and the latest ones.
+        ids = ids[:1] + ids[2:] if len(ids) > 2 else ids[1:]
+    else:
+        ref["references"] = ""
+    # A subject this long is rare; Gmail may then start a new thread, but the reply still arrives.
+    while len(json.dumps(ref)) > MAX_REF and ref["subject"]:
+        ref["subject"] = ref["subject"][: len(ref["subject"]) * 3 // 4]
+    return ref
 
 
 def build_reply(ref: dict, text: str, from_address: str) -> str:

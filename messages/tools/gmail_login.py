@@ -1,10 +1,15 @@
 """Signs in to your Google account once and gets a refresh token for the messages service.
 
     python tools/gmail_login.py --client-id <id> --client-secret <secret>
+    python tools/gmail_login.py --client-id <id> --client-secret <secret> --label work
 
 Before running: create an OAuth client of type "Desktop app" in Google Cloud (see README).
 This opens Google's sign-in page in your browser. After you allow access, it prints the refresh
 token, and (with --save-local) also stores everything in .local/config.json for local_server.py.
+
+Several accounts: run it once per Google account, with the same client id and secret. The first
+one is the main account; give each further one a short --label ("work", "school"). In Google's
+page, pick the account you mean (sign out of the others, or use a private window, if needed).
 
 Access asked for: read mail (gmail.readonly) and send mail (gmail.send), nothing else.
 """
@@ -17,6 +22,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import secrets
 import socket
 import sys
@@ -42,8 +48,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--client-id", required=True)
     parser.add_argument("--client-secret", required=True)
+    parser.add_argument("--label", default="main",
+                        help="for a second or third account: a short name, 1-16 lowercase letters or digits (default: main)")
     parser.add_argument("--save-local", action="store_true", help="also write .local/config.json for local testing")
     args = parser.parse_args()
+    if not re.fullmatch(r"[a-z0-9]{1,16}", args.label):
+        sys.exit("--label must be 1-16 lowercase letters or digits, for example: work")
 
     port = free_port()
     redirect = f"http://127.0.0.1:{port}"
@@ -56,7 +66,7 @@ def main() -> None:
         "response_type": "code",
         "scope": SCOPES,
         "access_type": "offline",
-        "prompt": "consent",  # always return a refresh token
+        "prompt": "select_account consent",  # pick the account each time; always return a refresh token
         "code_challenge": challenge,
         "code_challenge_method": "S256",
         "state": state,
@@ -107,10 +117,19 @@ def main() -> None:
 
     print("Refresh token:", refresh)
     print("Keep it private. It lets the messages service read and send your mail until you remove its access.")
+    if args.label == "main":
+        print("Store it with:  powershell -ExecutionPolicy Bypass -File tools\\put-secrets.ps1")
+    else:
+        print(f"Store it with:  powershell -ExecutionPolicy Bypass -File tools\\put-secrets.ps1 -GmailAccount {args.label}")
     if args.save_local:
         os.makedirs(os.path.dirname(LOCAL_CONFIG), exist_ok=True)
         config = json.load(open(LOCAL_CONFIG, encoding="utf-8")) if os.path.exists(LOCAL_CONFIG) else {}
-        config["gmail"] = {"clientId": args.client_id, "clientSecret": args.client_secret, "refreshToken": refresh}
+        gmail = config.setdefault("gmail", {})
+        gmail.update(clientId=args.client_id, clientSecret=args.client_secret)
+        if args.label == "main":
+            gmail["refreshToken"] = refresh
+        else:
+            gmail.setdefault("accounts", {})[args.label] = refresh
         with open(LOCAL_CONFIG, "w", encoding="utf-8") as f:
             json.dump(config, f, indent=1)
         print("Saved to", os.path.normpath(LOCAL_CONFIG))

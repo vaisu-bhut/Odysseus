@@ -13,11 +13,17 @@
   "slack": {
     "directMessages": "now",
     "groupMessages": "later",
-    "mentions": "now"
+    "mentions": "now",
+    "_threads": "Replies in channel threads you follow: ones you started, wrote in, or were mentioned in (what Slack itself follows for you).",
+    "threads": "now",
+    "_broadcasts": "@here, @channel, @everyone and user-group mentions in your channels.",
+    "broadcasts": "later",
+    "_keywords": "Channel messages with one of these words count as mentions, like Slack's own 'My keywords'. Whole words, any case.",
+    "keywords": []
   },
 
   "gmail": {
-    "_inbox": "Mail in Gmail's Primary tab.",
+    "_inbox": "Mail in Gmail's Primary tab, from every connected account.",
     "inbox": "later",
     "_dropCategories": "Gmail tabs that never come through.",
     "dropCategories": ["CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_UPDATES", "CATEGORY_FORUMS"],

@@ -1,16 +1,18 @@
 """Runs the messages service on this PC, for testing without AWS.
 
     python local_server.py --fake         stand-in Slack and Gmail (see tools/simulate.py)
+    python local_server.py --fake --gmail-accounts main,work    two stand-in Gmail accounts
     python local_server.py                real Slack and Gmail, with secrets in .local/config.json
 
 It listens on http://127.0.0.1:8788 (Slack events at /slack/events) and checks Gmail and waiting
 replies every 20 seconds. It talks to the local inbox (notifications/server/local_server.py) and
 uses that inbox's "messages" test token unless .local/config.json says otherwise.
 
-.local/config.json (only needed without --fake):
+.local/config.json (only needed without --fake; tools/gmail_login.py --save-local fills in Gmail):
     {"inboxUrl": "http://127.0.0.1:8787", "inboxToken": "...",
      "slack": {"signingSecret": "...", "userToken": "xoxp-..."},
-     "gmail": {"clientId": "...", "clientSecret": "...", "refreshToken": "..."}}
+     "gmail": {"clientId": "...", "clientSecret": "...", "refreshToken": "...",
+               "accounts": {"work": "<refresh token of a second account>"}}}
 """
 
 from __future__ import annotations
@@ -51,6 +53,8 @@ def main() -> None:
     parser.add_argument("--fake", action="store_true", help="stand-in Slack and Gmail")
     parser.add_argument("--port", type=int, default=8788)
     parser.add_argument("--every", type=int, default=20, help="seconds between Gmail/reply checks")
+    parser.add_argument("--gmail-accounts", default="main",
+                        help="with --fake: stand-in Gmail accounts, comma separated (default: main)")
     args = parser.parse_args()
 
     os.makedirs(LOCAL, exist_ok=True)
@@ -66,28 +70,40 @@ def main() -> None:
     inbox = InboxClient(inbox_url, inbox_token)
     state = FileState(os.path.join(LOCAL, "state-fake.json" if args.fake else "state.json"))
     if args.fake:
-        from fakes import FakeGmailApi, FakeSlackApi
+        from fakes import FakeGmailApi, FakeSlackApi, fake_gmail_address, fake_gmail_path
 
+        labels = [label.strip() for label in args.gmail_accounts.split(",") if label.strip()]
         service = Service(inbox, state, load_rules(),
                           slack_api=FakeSlackApi(names_path=os.path.join(LOCAL, "fake-slack-names.json"),
                                                  sent_path=os.path.join(LOCAL, "fake-slack-sent.json")),
                           slack_secret=FAKE_SLACK_SECRET,
-                          gmail_api=FakeGmailApi(os.path.join(LOCAL, "fake-gmail.json")))
+                          gmail_accounts={label: FakeGmailApi(fake_gmail_path(LOCAL, label), fake_gmail_address(label))
+                                          for label in labels})
     else:
         slack = config.get("slack", {})
         g = config.get("gmail", {})
-        service = make_service(inbox, state, load_rules(), {
+        secrets = {
             "slack-signing-secret": slack.get("signingSecret", ""),
             "slack-user-token": slack.get("userToken", ""),
             "gmail-client-id": g.get("clientId", ""),
             "gmail-client-secret": g.get("clientSecret", ""),
             "gmail-refresh-token": g.get("refreshToken", ""),
-        })
+        }
+        for label, token in (g.get("accounts") or {}).items():
+            secrets["gmail-refresh-token-" + label] = token
+        service = make_service(inbox, state, load_rules(), secrets)
+    print("Gmail accounts:", ", ".join(service.gmail) or "none")
+
+    def busy(part) -> bool:
+        """Anything worth printing: a count above zero, a first start, an error."""
+        if isinstance(part, dict):
+            return any(busy(v) for v in part.values())
+        return bool(part)
 
     def ticker():
         while True:
             result = service.tick()
-            if any(v for part in result.values() if isinstance(part, dict) for v in part.values()):
+            if busy(result):
                 print(time.strftime("%H:%M:%S"), "tick", json.dumps(result))
                 sys.stdout.flush()
             time.sleep(args.every)

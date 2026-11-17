@@ -11,14 +11,24 @@ from the phone. Everything else waits for a digest or never comes through.
             replies sent on Slack / Gmail  <------------+------ replies <-- written on the phone
 ```
 
-- **Slack:** direct messages and group messages, plus channel messages that mention you. Replies
-  are posted as you, in the same thread.
-- **Gmail:** new mail in the inbox. Promotions, Social, Updates, Forums and newsletters are
-  skipped. Replies go out in the same thread.
+- **Slack:** what Slack itself would notify you about.
+  - Direct and group messages, and channel messages that mention you.
+  - Replies in threads you follow: ones you started, wrote in or were mentioned in, even when they
+    do not mention you.
+  - `@here` and `@channel` (for the digest), and optional keywords.
+  - Replies are posted as you, in the same conversation and thread.
+- **Gmail:** new mail in the inbox, from one or several accounts. Promotions, Social, Updates,
+  Forums and newsletters are skipped. Replies go out in the same thread, from the address the mail
+  came to. The same mail sent to two of your addresses shows once.
 - **The filter** ([src/rules.json](src/rules.json)): **now** notifies right away, **later**
-  waits for the digest at 12:00 and 18:00, **drop** never reaches the phone. Defaults: Slack DMs and
-  mentions now; group messages and ordinary mail later; anything from the people you list, or with
-  words like "urgent", now.
+  waits for the digest at 12:00 and 18:00, **drop** never reaches the phone. Defaults: Slack DMs,
+  mentions and followed threads now; group messages, `@here` and ordinary mail later; anything
+  from the people you list, or with words like "urgent", now.
+- **Nothing is lost:**
+  - A message the inbox cannot take right now (inbox down, a wrong token after changing tokens)
+    is kept for up to 7 days and sent once that is fixed.
+  - A long backlog of mail is worked through over several checks, and replies always go first.
+  - A reply is sent once, even when two checks overlap.
 - **Runs in AWS** as one Lambda function: Slack calls its URL, and a schedule runs it every 2
   minutes. It talks to the inbox only through the inbox API, with its own token that can deliver
   messages and collect replies and nothing else. Free tier: about 22,000 scheduled runs a month,
@@ -33,10 +43,13 @@ Three windows:
 
 ```
 python ..\notifications\server\local_server.py --host 127.0.0.1
-python local_server.py --fake
+python local_server.py --fake --gmail-accounts main,work
 python tools\simulate.py slack --sender Priya --text "Can you look at the deck?"
 python tools\simulate.py gmail --sender "Landlord <landlord@example.com>" --subject Heater --body "Thursday at 10?"
+python tools\simulate.py gmail --account work --sender "Boss <boss@work.example>" --subject Rota --body "Shift moved"
 python tools\simulate.py gmail --sender "Shop <deals@shop.com>" --subject "50% off" --body sale --category promotions
+python tools\simulate.py slack --me --text "Starting the release" --where channel
+python tools\simulate.py slack --sender Marco --text "Build is green" --where channel --thread <ts printed above>
 python tools\simulate.py sent
 ```
 
@@ -50,10 +63,17 @@ python tools\simulate.py sent
 python -m unittest discover -s tests -v
 ```
 
-22 tests, run against the real inbox code: Slack signatures, URL check, DMs, mentions, ignored
-messages (your own, bots, edits, channel chatter), Slack retries, inbox outages; Gmail first run,
-filtering, newsletters, your own mail, history expiry, failed deliveries read again; replies on
-both platforms, permanent and temporary failures, and one platform failing without stopping the other.
+59 tests, run against the real inbox code:
+- **Slack:** signatures and the URL check; DMs and mentions; what is ignored (your own messages,
+  bots, edits, channel chatter); followed threads (started, written in, mentioned in, answered from
+  the phone); `@here`, user groups and keywords; replies landing in the right thread.
+- **Gmail:** first run; filtering and newsletters; your own mail; several accounts (ids, labels,
+  replies from the right address, the same mail once); mail deleted before it is read; very long
+  header chains; a 150-mail backlog spread over several checks.
+- **Nothing lost:** the inbox down, refusing, or answering "wrong token"; messages kept and sent
+  later, oldest first; long non-English text and emoji.
+- **Replies:** both platforms; permanent and temporary failures; never sent twice (a lost result,
+  overlapping checks); one broken reply not holding up the rest.
 
 ## Set up for real
 
@@ -84,6 +104,15 @@ It prints `slack_events_url`.
    python tools\gmail_login.py --client-id <id> --client-secret <secret>
    ```
    It opens Google's sign-in, asks for "read" and "send" access, and prints a refresh token.
+5. **More accounts** (optional): run it again for each, with a short name, and store each token
+   with that name. They share the same client id and secret.
+   ```
+   python tools\gmail_login.py --client-id <id> --client-secret <secret> --label work
+   powershell -ExecutionPolicy Bypass -File tools\put-secrets.ps1 -GmailAccount work
+   ```
+   If the app is still in "Testing", add each address as a test user first. A work or school
+   Google Workspace account may need its admin to allow the app. Outlook and Microsoft 365 mail
+   are not covered.
 
 ### 3. Slack
 
@@ -101,14 +130,15 @@ It prints `slack_events_url`.
 powershell -ExecutionPolicy Bypass -File tools\put-secrets.ps1
 ```
 
-It asks for the messages token, the Slack secret and token, and the three Gmail values, without
-showing them. They are stored encrypted in AWS Parameter Store. A platform you leave empty stays off.
+It asks for the messages token, the Slack secret and token, and the three Gmail values of the main
+account, without showing them. They are stored encrypted in AWS Parameter Store. A platform you
+leave empty stays off.
 
 ### 5. Choose who matters
 
 Edit [src/rules.json](src/rules.json): add names or addresses under `people` (always right away)
-and `muted` (never), change `urgentWords`, or move Slack group messages to `"now"`. Then
-`terraform apply` again.
+and `muted` (never), change `urgentWords`, add Slack `keywords`, or move Slack group messages,
+threads or `@here` between `"now"`, `"later"` and `"drop"`. Then `terraform apply` again.
 
 ## Files
 

@@ -11,6 +11,8 @@ import time
 from email import message_from_bytes
 from email.policy import default as default_policy
 
+import net
+
 
 class FakeSlackApi:
     def __init__(self, names: dict | None = None, me: str = "UME", sent_path: str | None = None,
@@ -75,7 +77,9 @@ class FakeGmailApi:
             self.box["historyId"] += 1
             n = len(self.box["messages"]) + 1
             message_id = f"{0x18c0000000000000 + n:x}"
-            headers = {"From": sender, "Subject": subject, "Message-ID": f"<m{n}@mail.example>", **(extra_headers or {})}
+            # Message-IDs are unique worldwide; the mailbox's own address keeps two stand-ins apart.
+            headers = {"From": sender, "Subject": subject, "Message-ID": f"<m{n}.{self.box['address']}>",
+                       **(extra_headers or {})}
             self.box["messages"].append({
                 "id": message_id,
                 "threadId": "t" + message_id,
@@ -97,21 +101,35 @@ class FakeGmailApi:
         with self.lock:
             self._reload()
             start = int(start_history_id)
-            ids = [m["id"] for m in self.box["messages"] if m["historyId"] > start]
-            return ids, str(self.box["historyId"])
+            found = [(m["id"], str(m["historyId"])) for m in self.box["messages"] if m["historyId"] > start]
+            return found, str(self.box["historyId"])
 
     def get_message(self, message_id: str) -> dict:
         with self.lock:
             self._reload()
-            return next(m for m in self.box["messages"] if m["id"] == message_id)
+            found = next((m for m in self.box["messages"] if m["id"] == message_id and not m.get("deleted")), None)
+            if found is None:
+                raise net.HttpError(404, {"error": {"message": "Requested entity was not found."}})
+            return found
+
+    def delete(self, message_id: str) -> None:
+        """Like deleting a mail in Gmail: it stays in the history but can no longer be read."""
+        with self.lock:
+            self._reload()
+            for m in self.box["messages"]:
+                if m["id"] == message_id:
+                    m["deleted"] = True
+            self._save()
 
     def send(self, raw: str, thread_id: str):
         email = message_from_bytes(base64.urlsafe_b64decode(raw), policy=default_policy)
         record = {
             "threadId": thread_id,
+            "from": email["From"],
             "to": email["To"],
             "subject": email["Subject"],
             "inReplyTo": email["In-Reply-To"],
+            "references": email["References"],
             "text": email.get_content().strip(),
         }
         with self.lock:
@@ -119,6 +137,15 @@ class FakeGmailApi:
             self.box["sent"].append(record)
             self._save()
         return True, "", False
+
+
+def fake_gmail_path(folder: str, label: str = "main") -> str:
+    """Where a stand-in Gmail account keeps its mailbox: fake-gmail.json for the main one."""
+    return os.path.join(folder, "fake-gmail.json" if label == "main" else f"fake-gmail-{label}.json")
+
+
+def fake_gmail_address(label: str = "main") -> str:
+    return "me@example.com" if label == "main" else f"me.{label}@example.com"
 
 
 def _append(path: str, record: dict) -> None:

@@ -48,7 +48,8 @@ def call(app, method, path, token, body=None, query=None):
         "requestContext": {"http": {"method": method}},
         "headers": {"Authorization": f"Bearer {token}"},
         "queryStringParameters": query,
-        "body": json.dumps(body) if body is not None else "",
+        # The same encoding as net.request: plain UTF-8, so the inbox's size limit is tested for real.
+        "body": json.dumps(body, ensure_ascii=False) if body is not None else "",
     })
     data = json.loads(r["body"]) if r["body"] else None
     if r["statusCode"] >= 400:

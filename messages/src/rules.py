@@ -27,7 +27,7 @@ def classify(rules: dict, platform: str, who: str, text: str, kind: str, labels:
              bulk: bool = False) -> str:
     """
     who    sender name and address, e.g. "Priya Shah <priya@example.com>"
-    kind   slack: "dm", "group", "mention"; gmail: "mail"
+    kind   slack: "dm", "group", "mention", "thread", "broadcast"; gmail: "mail"
     labels gmail label ids (categories)
     bulk   gmail: has an unsubscribe link or a bulk/list header
     """
@@ -40,7 +40,9 @@ def classify(rules: dict, platform: str, who: str, text: str, kind: str, labels:
         slack = rules.get("slack", {})
         decision = {"dm": slack.get("directMessages", NOW),
                     "group": slack.get("groupMessages", LATER),
-                    "mention": slack.get("mentions", NOW)}.get(kind, DROP)
+                    "mention": slack.get("mentions", NOW),
+                    "thread": slack.get("threads", NOW),
+                    "broadcast": slack.get("broadcasts", LATER)}.get(kind, DROP)
     elif platform == "gmail":
         gmail = rules.get("gmail", {})
         if set(labels or []) & set(gmail.get("dropCategories", [])):

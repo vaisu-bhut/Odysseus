@@ -1,6 +1,7 @@
 """Slack: a Slack app installed with your user token. Slack's Events API calls us for each new
-message; we keep direct messages, group messages and channel messages that mention you, and
-replies are posted as you."""
+message. We keep what Slack itself would notify you about: direct and group messages, channel
+messages that mention you, replies in threads you follow, and @here / @channel (for the digest).
+Replies are posted as you, in the same conversation and thread."""
 
 from __future__ import annotations
 
@@ -16,8 +17,10 @@ API = "https://slack.com/api/"
 MAX_AGE_SECONDS = 300
 _USER_RE = re.compile(r"<@([A-Z0-9]+)(?:\|[^>]*)?>")
 _LINK_RE = re.compile(r"<(https?://[^|>]+)(?:\|([^>]+))?>")
-_CHANNEL_RE = re.compile(r"<#[A-Z0-9]+\|([^>]+)>")
+_CHANNEL_RE = re.compile(r"<#([A-Z0-9]+)(?:\|([^>]*))?>")
 _SPECIAL_RE = re.compile(r"<!(here|channel|everyone)(?:\|[^>]*)?>")
+_OTHER_SPECIAL_RE = re.compile(r"<!([^>|]+)(?:\|([^>]*))?>")  # user groups, dates
+_BROADCAST_RE = re.compile(r"<!(?:here|channel|everyone|subteam\^[A-Z0-9]+)(?:\|[^>]*)?>")
 # Message kinds without a person behind them (edits, joins, deletions...). file_share is a real message.
 _KEEP_SUBTYPES = {None, "file_share", "thread_broadcast"}
 # Slack API errors worth trying again.
@@ -46,24 +49,55 @@ def keep(event: dict) -> bool:
     return event.get("type") == "message" and event.get("subtype") in _KEEP_SUBTYPES and not event.get("bot_id")
 
 
-def kind_of(event: dict, me: str) -> str | None:
-    """'dm', 'group' or 'mention'; None for channel chatter that does not mention you."""
+def in_thread(event: dict) -> bool:
+    """A reply inside a thread (not the thread's first message)."""
+    return bool(event.get("thread_ts")) and event.get("thread_ts") != event.get("ts")
+
+
+def thread_root(event: dict) -> str:
+    """The first message of the thread this message is in, or the message itself."""
+    return event.get("thread_ts") or event.get("ts") or ""
+
+
+def mentions(text: str, user_id: str) -> bool:
+    return bool(user_id) and re.search("<@" + re.escape(user_id) + r"(?:\|[^>]*)?>", text or "") is not None
+
+
+def kind_of(event: dict, me: str, following: bool = False, keywords=()) -> str | None:
+    """
+    dm         a direct message (also a reply in a DM thread)
+    group      a group direct message
+    mention    a channel message that mentions you, or has one of your keywords
+    thread     a reply in a channel thread you follow
+    broadcast  @here, @channel, @everyone or a user group, in a channel
+    None       other channel chatter
+    """
     channel_type = event.get("channel_type")
+    text = event.get("text") or ""
     if channel_type == "im":
         return "dm"
     if channel_type == "mpim":
         return "group"
-    if channel_type in ("channel", "group") and me and f"<@{me}" in (event.get("text") or ""):
+    if channel_type not in ("channel", "group"):
+        return None
+    if mentions(text, me) or any(k and re.search(r"(?<!\w)" + re.escape(k) + r"(?!\w)", text, re.IGNORECASE)
+                                 for k in keywords):
         return "mention"
+    if following:
+        return "thread"
+    if _BROADCAST_RE.search(text):
+        return "broadcast"
     return None
 
 
-def readable(text: str, name_of) -> str:
+def readable(text: str, name_of, channel_of=None) -> str:
     """Turns Slack's markup into plain text: <@U123> -> @Priya, <https://x|label> -> label (https://x)."""
     text = _USER_RE.sub(lambda m: "@" + name_of(m.group(1)), text or "")
     text = _LINK_RE.sub(lambda m: f"{m.group(2)} ({m.group(1)})" if m.group(2) and m.group(2) != m.group(1) else m.group(1), text)
-    text = _CHANNEL_RE.sub(lambda m: "#" + m.group(1), text)
+    text = _CHANNEL_RE.sub(lambda m: "#" + (m.group(2) or (channel_of(m.group(1)) if channel_of else "channel")), text)
     text = _SPECIAL_RE.sub(lambda m: "@" + m.group(1), text)
+    # <!subteam^S1|@design> -> @design; <!date^...|Feb 18> -> Feb 18
+    text = _OTHER_SPECIAL_RE.sub(lambda m: m.group(2) or ("@" + m.group(1).split("^")[0]), text)
     return html.unescape(text).strip()
 
 
@@ -84,7 +118,11 @@ class SlackApi:
         return reply["user_id"]
 
     def user_name(self, user_id: str) -> str:
-        reply = net.request("GET", API + "users.info?user=" + user_id, headers=self.headers, timeout=8)
+        """The person's name, or the raw id if Slack cannot say right now (not kept; asked again next time)."""
+        try:
+            reply = net.request("GET", API + "users.info?user=" + user_id, headers=self.headers, timeout=8)
+        except net.HttpError:
+            return user_id
         if not isinstance(reply, dict) or not reply.get("ok"):
             return user_id
         user = reply.get("user", {})
@@ -92,7 +130,10 @@ class SlackApi:
         return profile.get("display_name") or profile.get("real_name") or user.get("real_name") or user.get("name") or user_id
 
     def channel_name(self, channel_id: str) -> str:
-        reply = net.request("GET", API + "conversations.info?channel=" + channel_id, headers=self.headers, timeout=8)
+        try:
+            reply = net.request("GET", API + "conversations.info?channel=" + channel_id, headers=self.headers, timeout=8)
+        except net.HttpError:
+            return channel_id
         if isinstance(reply, dict) and reply.get("ok"):
             return reply.get("channel", {}).get("name") or channel_id
         return channel_id

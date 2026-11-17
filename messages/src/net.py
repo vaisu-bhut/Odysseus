@@ -27,7 +27,9 @@ def request(method: str, url: str, *, headers: dict | None = None, json_body=Non
     data = None
     headers = dict(headers or {})
     if json_body is not None:
-        data = json.dumps(json_body).encode("utf-8")
+        # Plain UTF-8, not \u escapes: escaping makes non-English text and emoji up to 6 times
+        # bigger, enough to push a long message past the inbox's size limit.
+        data = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
         headers.setdefault("Content-Type", "application/json; charset=utf-8")
     elif form is not None:
         data = urllib.parse.urlencode(form).encode("utf-8")

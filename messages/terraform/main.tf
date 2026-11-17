@@ -30,9 +30,9 @@ locals {
 
 resource "aws_dynamodb_table" "state" {
   name           = "${var.name}-state"
-  billing_mode   = "PROVISIONED" # covered by the always-free 25 units, like the inbox table
-  read_capacity  = 1
-  write_capacity = 1
+  billing_mode   = "PROVISIONED" # covered by the always-free 25 units, together with the inbox table's 5
+  read_capacity  = 5
+  write_capacity = 5
   hash_key       = "k"
 
   attribute {
@@ -79,8 +79,9 @@ resource "aws_iam_role_policy" "fn" {
     Version = "2012-10-17"
     Statement = [
       {
+        # UpdateItem and DeleteItem: the queue of messages waiting for the inbox.
         Effect   = "Allow"
-        Action   = ["dynamodb:GetItem", "dynamodb:PutItem"]
+        Action   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"]
         Resource = aws_dynamodb_table.state.arn
       },
       {
@@ -124,6 +125,13 @@ resource "aws_lambda_function" "fn" {
   }
 
   depends_on = [aws_cloudwatch_log_group.fn, aws_iam_role_policy.fn]
+}
+
+# The schedule invokes the function asynchronously. Lambda would retry a failed or timed-out
+# tick about a minute later, on top of the next scheduled one; the next tick is retry enough.
+resource "aws_lambda_function_event_invoke_config" "fn" {
+  function_name          = aws_lambda_function.fn.function_name
+  maximum_retry_attempts = 0
 }
 
 # ------------------------------------------------------------------ Slack's way in
