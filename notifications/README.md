@@ -20,7 +20,8 @@ One small inbox in AWS, used in two directions:
 - **phone\\**: the Android app `com.rajadi.lockdown.notify`. Keeper's policy lets it, and only it
   besides Notes, reach the internet.
 - **windows\\**: Calm Inbox, a Tauri tray app. Starts with Windows, sits above the taskbar in the
-  bottom-right corner, hides to the tray.
+  bottom-right corner, hides to the tray. Its Notes tab shows the phone's notes
+  ([../notes](../notes/README.md)).
 - **../../messages**: the Gmail and Slack connectors that fill the phone's inbox and send replies.
 
 ## Security

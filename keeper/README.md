@@ -20,8 +20,8 @@ OS. It uses Android's built-in "device owner" mode, the same mode companies use 
 | Music | No | Audio files |
 | Camera | No | Camera only, no microphone, no location. No gallery app |
 | My Files | No | Music, map data, photos, recordings |
-| Notifications (to build) | **Yes** | Notifications |
-| Notes (to build) | **Yes** | Microphone for voice notes |
+| Notifications ([../notifications](../notifications/README.md)) | **Yes** | Notifications |
+| Notes ([../notes](../notes/README.md)) | **Yes** | Microphone for voice notes |
 | Keeper Settings | No | Volume, brightness, screen timeout |
 
 Everything else is hidden, has no internet, and has no camera, microphone, location or other sensors.
@@ -291,7 +291,9 @@ added safely.
   attach a photo. Add `com.google.android.providers.media.module` to `lockTaskExtras` to allow it.
 ## Next
 
-- Notifications app (`com.rajadi.lockdown.notify`): built in [../notifications](../notifications/README.md)
-  (phone to PC so far). Next: messages the other way, from your accounts to the phone.
-- Notes app (`com.rajadi.lockdown.notes`): text and voice notes, synced to your cloud.
+- Notifications app (`com.rajadi.lockdown.notify`): built in [../notifications](../notifications/README.md),
+  with Gmail and Slack in [../messages](../messages/README.md).
+- Notes app (`com.rajadi.lockdown.notes`): built in [../notes](../notes/README.md). On the locked
+  Android 16 emulator Keeper lists it as the second internet app with the microphone, and
+  `verify-lockdown.ps1` passes 48 of 48 with both apps installed.
 - Signed policy updates from your server, so the policy can change without reinstalling Keeper.

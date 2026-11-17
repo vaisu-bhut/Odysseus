@@ -11,10 +11,14 @@ lockdown-app\
     phone\                the phone's Notifications app (one of the two apps allowed online)
     windows\              Calm Inbox, the tray widget in the bottom-right corner of the PC
   messages\               Gmail and Slack to the phone, replies back (Lambda + schedule)
+  notes\                  text and voice notes
+    server\               the notes service in AWS (Lambda + DynamoDB + private S3), plus a local test server
+    phone\                the phone's Notes app (the other app allowed online)
   docs\                   plans
 ```
 
-Later apps (for example Notes) get their own folder next to `notifications\` and `messages\`.
+Later apps get their own folder next to `notifications\`, `messages\` and `notes\`. Calm Inbox
+(`notifications\windows`) shows both messages and notes on the PC.
 
 | Part | Built with | Start here |
 |---|---|---|
@@ -23,6 +27,8 @@ Later apps (for example Notes) get their own folder next to `notifications\` and
 | Phone app | Kotlin, Jetpack Compose, WorkManager | [notifications/phone/README.md](notifications/phone/README.md) |
 | Windows widget | Tauri 2 (Rust + plain HTML/JS) | [notifications/windows/README.md](notifications/windows/README.md) |
 | Messages service | Python on AWS Lambda, EventBridge Scheduler, Terraform | [messages/README.md](messages/README.md) |
+| Notes service | Python on AWS Lambda, DynamoDB, S3, Terraform | [notes/server/README.md](notes/server/README.md) |
+| Notes app | Kotlin, Jetpack Compose, WorkManager | [notes/phone/README.md](notes/phone/README.md) |
 
 How they fit together: [notifications/README.md](notifications/README.md).
 
