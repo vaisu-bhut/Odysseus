@@ -36,10 +36,12 @@ import re
 import time
 from typing import Any, Callable
 
-from store import INBOX, PHONE, REPLIES
+from store import INBOX, OUTBOX, PHONE, REPLIES
 
 MAX_TEXT = 2000
-MAX_BODY = 8 * 1024
+# 2,000 characters of emoji or non-English text are up to 8 KB of UTF-8, plus sender, chat and
+# a 2 KB reply reference: 16 KB leaves room for all of it.
+MAX_BODY = 16 * 1024
 MAX_REF = 2048
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 100
@@ -254,6 +256,9 @@ class App:
             "expiresAt": self._expires(now_ms),
         }
         stored, created = self.store.put_once(item, REPLIES)
+        if stored.get("status") == "pending":
+            # Also on a repeat: if the first attempt stopped between the two writes, this fixes it.
+            self.store.save({"key": stored["key"], "expiresAt": stored["expiresAt"]}, OUTBOX)
         return _response(201 if created else 200, {"reply": _public_reply(stored)})
 
     def _replies(self, event: dict, caller: dict) -> dict:
@@ -268,14 +273,17 @@ class App:
     def _pending(self, caller: dict) -> dict:
         if "outbox" not in caller["scopes"]:
             return _error(403, "This token cannot collect replies.")
-        pending, after = [], ""
-        for _ in range(10):
-            items, more = self.store.list_after(after, MAX_LIMIT, REPLIES)
-            pending += [i for i in items if i.get("status") == "pending" and not self._expired(i)]
-            if not more or not items or len(pending) >= 25:
+        pointers, _ = self.store.list_after("", MAX_LIMIT, OUTBOX)
+        pending = []
+        for pointer in pointers:
+            reply = self.store.get(pointer["key"], REPLIES)
+            if not reply or reply.get("status") != "pending" or self._expired(reply):
+                self.store.delete(pointer["key"], OUTBOX)  # settled or gone: tidy up
+                continue
+            pending.append(reply)
+            if len(pending) >= 25:
                 break
-            after = items[-1]["key"]
-        return _response(200, {"replies": [_outbox_reply(i) for i in pending[:25]]})
+        return _response(200, {"replies": [_outbox_reply(i) for i in pending]})
 
     def _result(self, event: dict, key: str, caller: dict) -> dict:
         if "outbox" not in caller["scopes"]:
@@ -297,6 +305,8 @@ class App:
             reply.update(status="failed", error=error or "Could not be sent.", doneAt=self._now_ms(),
                          attempts=reply.get("attempts", 0) + 1)
         self.store.save(reply, REPLIES)
+        if reply["status"] != "pending":
+            self.store.delete(key, OUTBOX)
         return _response(200, {"reply": _public_reply(reply)})
 
     # ------------------------------------------------------------------ shared

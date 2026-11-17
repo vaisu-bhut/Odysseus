@@ -27,9 +27,13 @@ Gmail, Slack and others to the phone:
 
 Every request except `/health` needs `Authorization: Bearer <token>`. Records are sorted by the
 time the server received them, so a note written offline hours ago still shows up as new on the
-PC. Every `id` is stored once, so retries never duplicate anything.
+PC. Every `id` is stored once, so retries never duplicate anything: a record and its "seen this
+id" marker are written in one transaction, so a failure half-way never leaves an id that looks
+stored. Replies waiting to be sent have their own small list, so they are found at once however
+many old replies there are.
 
-Limits: text up to 2,000 characters, body up to 8 KB, `ref` up to 2 KB. Everything is kept 30 days.
+Limits: text up to 2,000 characters (any language, emoji included), body up to 16 KB, `ref` up
+to 2 KB. Everything is kept 30 days.
 
 ## Test
 
@@ -37,11 +41,17 @@ Limits: text up to 2,000 characters, body up to 8 KB, `ref` up to 2 KB. Everythi
 python -m unittest discover -s tests -v
 ```
 
-29 tests. Notes: tokens and scopes, sending, retries, cursors and paging, offline-queued notes,
-expiry, dismissing, bad input, no internal details in error replies. Two-way: delivery and
-duplicates, the reply reference staying on the server, separate phone and PC inboxes, each
-token limited to its job, the full reply round trip, retries then giving up, permanent failures,
-replies to messages that cannot be answered or have expired, and old data files still loading.
+36 tests:
+- **Notes:** tokens and scopes, sending, retries, cursors and paging, offline-queued notes, expiry,
+  dismissing, bad input, no internal details in error replies.
+- **Two-way:**
+  - delivery and duplicates; the reply reference staying on the server; separate phone and PC
+    inboxes; each token limited to its job;
+  - the full reply round trip; retries then giving up; permanent failures; replies to messages that
+    cannot be answered or have expired;
+  - a waiting reply behind 1,050 old ones; old data files still loading.
+- **The AWS storage code**, against an in-memory stand-in for DynamoDB (no AWS needed): stored
+  once, nothing half-stored when a write fails, the reply round trip.
 
 Local server (same code, data in `.local/inbox.json`, test tokens in `.local/dev-tokens.json`):
 
@@ -82,9 +92,9 @@ To change the tokens: run `new_tokens.py` again, `terraform apply`, and update e
 At 50 notes a day with the PC checking every 30 seconds around the clock, plus the phone checking
 every 15 minutes and the messages service delivering mail and Slack messages: roughly 100,000
 Lambda requests and a few thousand DynamoDB writes a month. Lambda's always-free allowance is
-1 million requests; DynamoDB's is 25 GB plus 25 provisioned read and write units. The table uses
-provisioned capacity (1 read, 1 write unit) because on-demand tables are billed from the first
-request. Logs are kept 7 days.
+1 million requests; DynamoDB's is 25 GB plus 25 provisioned read and write units per account. The
+table uses provisioned capacity (5 read, 5 write units; the messages service's table takes another
+5 and 5) because on-demand tables are billed from the first request. Logs are kept 7 days.
 
 ## Files
 

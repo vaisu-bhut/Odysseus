@@ -3,7 +3,9 @@
 Records live in "boxes" (the DynamoDB partition key):
     inbox    notes sent from the phone to the PC
     phone    messages from Gmail, Slack and others, on their way to the phone
-    replies  replies written on the phone, waiting for the messages service to send them
+    replies  replies written on the phone, and whether each was sent
+    outbox   one small pointer per reply still waiting to be sent, removed once it is settled,
+             so the waiting ones are found at once however many old replies there are
 Within a box the sort key is the record key ("<13-digit ms>_<id>"), so a box reads in time order.
 Every record id also gets a small "ids" record, so a retried send is recognised and not stored
 twice. Everything expires through DynamoDB's TTL (attribute expiresAt).
@@ -19,6 +21,7 @@ from decimal import Decimal
 INBOX = "inbox"
 PHONE = "phone"
 REPLIES = "replies"
+OUTBOX = "outbox"
 IDS = "ids"
 
 
@@ -29,28 +32,42 @@ class DynamoStore:
         self.table = boto3.resource("dynamodb").Table(table_name)
 
     def put_once(self, item: dict, box: str = INBOX) -> tuple[dict, bool]:
+        """Stores the record and its "ids" record in one transaction: both are written or neither.
+        (Two separate writes could stop half-way, leaving an id that looks stored while the record
+        is missing; every retry would then be told "already have it" and the message lost.)"""
+        from boto3.dynamodb.types import TypeSerializer
         from botocore.exceptions import ClientError
 
+        typed = TypeSerializer().serialize
+        ids_record = {"pk": IDS, "sk": item["id"], "key": item["key"], "box": box, "expiresAt": item["expiresAt"]}
+        record = {"pk": box, "sk": item["key"], **item}
         try:
-            self.table.put_item(
-                Item={"pk": IDS, "sk": item["id"], "key": item["key"], "box": box, "expiresAt": item["expiresAt"]},
-                ConditionExpression="attribute_not_exists(sk)",
-            )
+            self.table.meta.client.transact_write_items(TransactItems=[
+                {"Put": {"TableName": self.table.name,
+                         "Item": {k: typed(v) for k, v in _to_dynamo(ids_record).items()},
+                         "ConditionExpression": "attribute_not_exists(sk)"}},
+                {"Put": {"TableName": self.table.name,
+                         "Item": {k: typed(v) for k, v in _to_dynamo(record).items()}}},
+            ])
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
-                raise
-            seen = self.table.get_item(Key={"pk": IDS, "sk": item["id"]}).get("Item")
+            reasons = exc.response.get("CancellationReasons") or []
+            seen_before = (exc.response.get("Error", {}).get("Code") == "TransactionCanceledException"
+                           and bool(reasons) and reasons[0].get("Code") == "ConditionalCheckFailed")
+            if not seen_before:
+                raise  # throttled or a clash: nothing was written, the caller gets an error and retries
+            seen = self.table.get_item(Key={"pk": IDS, "sk": item["id"]}, ConsistentRead=True).get("Item")
             key = seen["key"] if seen else item["key"]
-            existing = self.table.get_item(Key={"pk": box, "sk": key}).get("Item")
+            existing = self.table.get_item(Key={"pk": box, "sk": key}, ConsistentRead=True).get("Item")
             if existing:
                 return _plain(existing), False
             # Already dismissed or expired: report the original key without storing again.
             return {**item, "key": key}, False
-        self.table.put_item(Item=_to_dynamo({"pk": box, "sk": item["key"], **item}))
         return item, True
 
     def get(self, key: str, box: str) -> dict | None:
-        found = self.table.get_item(Key={"pk": box, "sk": key}).get("Item")
+        # Strongly consistent: a record written a moment ago must never look missing, because
+        # "missing" leads to deleting its outbox pointer or refusing a reply.
+        found = self.table.get_item(Key={"pk": box, "sk": key}, ConsistentRead=True).get("Item")
         return _plain(found) if found else None
 
     def save(self, item: dict, box: str) -> None:

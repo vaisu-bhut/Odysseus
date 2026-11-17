@@ -181,6 +181,34 @@ class TwoWayTests(unittest.TestCase):
     def test_result_for_unknown_reply(self):
         self.assertEqual(self.call("POST", "/replies/1800000000000_unknown-01/result", SERVICE, {"ok": True})[0], 404)
 
+    def test_waiting_reply_is_found_behind_many_old_ones(self):
+        # 1,050 replies already sent earlier this month, then a new one: it must still go out.
+        for n in range(1050):
+            self.app.store.save({"key": f"1799990000{n:03d}_old-reply-{n:05d}", "id": f"old-reply-{n:05d}",
+                                 "messageKey": "1799990000000_x-0000001", "platform": "slack", "text": "old",
+                                 "status": "sent", "createdAt": 1, "expiresAt": 9_999_999_999}, "replies")
+        key = self.deliver()[1]["message"]["key"]
+        self.call("POST", "/replies", PHONE, {"id": "reply-000001", "messageKey": key, "text": "On it"})
+        pending = self.call("GET", "/replies/pending", SERVICE)[1]["replies"]
+        self.assertEqual([r["text"] for r in pending], ["On it"])
+
+    def test_settled_replies_leave_the_outbox(self):
+        key = self.deliver()[1]["message"]["key"]
+        self.call("POST", "/replies", PHONE, {"id": "reply-000001", "messageKey": key, "text": "On it"})
+        rkey = self.call("GET", "/replies/pending", SERVICE)[1]["replies"][0]["key"]
+        self.assertEqual(len(self.app.store.list_after("", 100, "outbox")[0]), 1)
+        self.call("POST", f"/replies/{rkey}/result", SERVICE, {"ok": True})
+        self.assertEqual(self.app.store.list_after("", 100, "outbox")[0], [])
+
+    def test_phone_resending_a_reply_repairs_a_lost_outbox_entry(self):
+        key = self.deliver()[1]["message"]["key"]
+        body = {"id": "reply-000001", "messageKey": key, "text": "On it"}
+        rkey = self.call("POST", "/replies", PHONE, body)[1]["reply"]["key"]
+        self.app.store.delete(rkey, "outbox")  # as if the server stopped between the two writes
+        self.assertEqual(self.call("GET", "/replies/pending", SERVICE)[1]["replies"], [])
+        self.call("POST", "/replies", PHONE, body)  # the phone did not hear back, so it sends again
+        self.assertEqual(len(self.call("GET", "/replies/pending", SERVICE)[1]["replies"]), 1)
+
     def test_old_single_box_files_still_load(self):
         import tempfile
 

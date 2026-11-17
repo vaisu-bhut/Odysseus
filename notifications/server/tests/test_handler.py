@@ -34,7 +34,8 @@ def event(method, path, token=None, body=None, query=None):
         "requestContext": {"http": {"method": method}},
         "headers": headers,
         "queryStringParameters": query,
-        "body": json.dumps(body) if isinstance(body, (dict, list)) else body,
+        # Plain UTF-8, as the phone and the messages service send it.
+        "body": json.dumps(body, ensure_ascii=False) if isinstance(body, (dict, list)) else body,
     }
 
 
@@ -93,11 +94,13 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(self.send(created="yesterday")["statusCode"], 400)
         r = self.app.handle(event("POST", "/messages", PHONE, "not json"))
         self.assertEqual(r["statusCode"], 400)
-        r = self.app.handle(event("POST", "/messages", PHONE, "x" * 9000))
+        r = self.app.handle(event("POST", "/messages", PHONE, "x" * 17000))
         self.assertEqual(r["statusCode"], 413)
 
     def test_text_at_the_limit_is_accepted(self):
         self.assertEqual(self.send(text="x" * 2000)["statusCode"], 201)
+        # 2,000 emoji are 8,000 bytes of UTF-8: still one note, not "too large".
+        self.assertEqual(self.send(text="🙂" * 2000, msg_id="emoji-0000001")["statusCode"], 201)
 
     # ---------------------------------------------------------------- read
 

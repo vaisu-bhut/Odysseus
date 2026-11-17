@@ -25,11 +25,13 @@ provider "aws" {
 
 resource "aws_dynamodb_table" "inbox" {
   name = "${var.name}-inbox"
-  # Provisioned at 1 read / 1 write unit: covered by the always-free 25 units.
+  # Provisioned at 5 read / 5 write units: covered by the always-free 25 of each per account
+  # (the messages service's table takes 5 + 5 more). Each stored message is one small
+  # transaction of two writes, so 5 units keep up when a backlog arrives at once.
   # (On-demand mode would be billed from the first request.)
   billing_mode   = "PROVISIONED"
-  read_capacity  = 1
-  write_capacity = 1
+  read_capacity  = 5
+  write_capacity = 5
   hash_key       = "pk"
   range_key      = "sk"
 
