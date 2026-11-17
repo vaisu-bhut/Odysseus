@@ -27,6 +27,8 @@ class ConfigReceiver : BroadcastReceiver() {
         Config.save(context, url, token)
         Outbox.requeueFailed(context)
         SendWorker.enqueue(context, now = true)
+        com.rajadi.lockdown.notify.work.FetchWorker.schedule(context)
+        com.rajadi.lockdown.notify.work.FetchWorker.checkSoon(context)
         resultData = "saved"
     }
 

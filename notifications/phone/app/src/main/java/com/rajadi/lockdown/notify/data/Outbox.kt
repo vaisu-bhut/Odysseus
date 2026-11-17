@@ -8,7 +8,11 @@ import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
+/** Getting it to the inbox. */
 enum class Status { QUEUED, SENDING, SENT, FAILED }
+
+/** What a note or reply is: a note goes to the PC; a reply answers a message from Gmail or Slack. */
+enum class Kind { NOTE, REPLY }
 
 data class OutMessage(
     val id: String,
@@ -19,16 +23,22 @@ data class OutMessage(
     val error: String? = null,
     val attempts: Int = 0,
     val sentAt: Long? = null,
+    val kind: Kind = Kind.NOTE,
+    /** For replies: the key of the message being answered. */
+    val replyTo: String? = null,
+    /** For replies: what the messages service reports ("pending", "sent", "failed"). */
+    val remoteStatus: String? = null,
+    val remoteError: String? = null,
 )
 
 /**
- * Every message is written to the phone first and only then sent, so nothing is lost when
- * there is no signal or the app is closed mid-send. Oldest first. Sent messages are trimmed
- * to the most recent [KEEP_SENT]; unsent ones are never dropped.
+ * Every note and reply is written to the phone first and only then sent, so nothing is lost when
+ * there is no signal or the app is closed mid-send. Oldest first. Finished ones are trimmed to the
+ * most recent [KEEP_DONE]; unsent ones are never dropped.
  */
 object Outbox {
     private const val FILE_NAME = "outbox.json"
-    private const val KEEP_SENT = 200
+    private const val KEEP_DONE = 200
     const val MAX_TEXT = 2000
 
     private val lock = Any()
@@ -48,12 +58,14 @@ object Outbox {
         }
     }
 
-    fun add(context: Context, text: String): OutMessage {
+    fun add(context: Context, text: String, kind: Kind = Kind.NOTE, replyTo: String? = null): OutMessage {
         val message = OutMessage(
             id = UUID.randomUUID().toString(),
             text = text.take(MAX_TEXT),
             createdAt = System.currentTimeMillis(),
             status = Status.QUEUED,
+            kind = kind,
+            replyTo = replyTo,
         )
         mutate(context) { it + message }
         return message
@@ -67,6 +79,12 @@ object Outbox {
 
     fun hasPending(context: Context): Boolean = nextPending(context) != null
 
+    /** Replies that reached the inbox but whose final result is not known yet. */
+    fun repliesAwaitingResult(context: Context): List<OutMessage> {
+        ensureLoaded(context)
+        return state.value.filter { it.kind == Kind.REPLY && it.status == Status.SENT && it.remoteStatus !in setOf("sent", "failed") }
+    }
+
     fun update(context: Context, id: String, change: (OutMessage) -> OutMessage) =
         mutate(context) { list -> list.map { if (it.id == id) change(it) else it } }
 
@@ -77,19 +95,36 @@ object Outbox {
     fun requeueFailed(context: Context) =
         mutate(context) { list -> list.map { if (it.status == Status.FAILED) it.copy(status = Status.QUEUED, error = null) else it } }
 
+    /** Applies the results the inbox reports for replies, matched by id. */
+    fun applyReplyResults(context: Context, results: Map<String, Pair<String, String?>>) {
+        if (results.isEmpty()) return
+        mutate(context) { list ->
+            list.map { m ->
+                val r = results[m.id]
+                if (m.kind == Kind.REPLY && r != null && (m.remoteStatus != r.first || m.remoteError != r.second)) {
+                    m.copy(remoteStatus = r.first, remoteError = r.second)
+                } else {
+                    m
+                }
+            }
+        }
+    }
+
     private fun mutate(context: Context, change: (List<OutMessage>) -> List<OutMessage>) {
         synchronized(lock) {
             ensureLoaded(context)
-            val next = trim(change(state.value))
+            val before = state.value
+            val next = trim(change(before))
+            if (next == before) return
             write(context, next)
             state.value = next
         }
     }
 
     private fun trim(list: List<OutMessage>): List<OutMessage> {
-        val sent = list.count { it.status == Status.SENT }
-        if (sent <= KEEP_SENT) return list
-        var drop = sent - KEEP_SENT
+        val done = list.count { it.status == Status.SENT }
+        if (done <= KEEP_DONE) return list
+        var drop = done - KEEP_DONE
         return list.filter { m ->
             if (m.status == Status.SENT && drop > 0) {
                 drop--
@@ -120,6 +155,10 @@ object Outbox {
                     error = o.optString("error").ifEmpty { null },
                     attempts = o.optInt("attempts"),
                     sentAt = if (o.has("sentAt")) o.getLong("sentAt") else null,
+                    kind = runCatching { Kind.valueOf(o.optString("kind", "NOTE")) }.getOrDefault(Kind.NOTE),
+                    replyTo = o.optString("replyTo").ifEmpty { null },
+                    remoteStatus = o.optString("remoteStatus").ifEmpty { null },
+                    remoteError = o.optString("remoteError").ifEmpty { null },
                 )
             }
         } catch (e: Exception) {
@@ -139,10 +178,14 @@ object Outbox {
                     .put("createdAt", m.createdAt)
                     .put("status", m.status.name)
                     .put("attempts", m.attempts)
+                    .put("kind", m.kind.name)
                     .apply {
                         m.key?.let { put("key", it) }
                         m.error?.let { put("error", it) }
                         m.sentAt?.let { put("sentAt", it) }
+                        m.replyTo?.let { put("replyTo", it) }
+                        m.remoteStatus?.let { put("remoteStatus", it) }
+                        m.remoteError?.let { put("remoteError", it) }
                     },
             )
         }

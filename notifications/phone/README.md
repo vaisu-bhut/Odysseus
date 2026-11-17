@@ -1,33 +1,47 @@
 # Notifications (phone app)
 
-Android app `com.rajadi.lockdown.notify`: write a message, it goes to the inbox, and Calm Inbox
-shows it on the PC. Keeper's policy already lists this package as one of the two apps allowed
-online.
+Android app `com.rajadi.lockdown.notify`, the calm phone's one window to the outside. Keeper's
+policy already lists this package as one of the two apps allowed online.
 
-- **Nothing is lost.** Each message is saved on the phone first, then sent in order. No signal,
-  a timeout or a busy server means it waits and tries again (30 s, then longer each time),
+Two tabs:
+
+- **Inbox:** messages from Gmail and Slack (filled by `messages\`). Right-away ones (people on your
+  list, direct messages, mentions, urgent words) notify at once; the rest are gathered into one
+  quiet notification at 12:00 and 18:00. Open a message to read it in full and reply; the reply
+  shows "Sent on Slack" (or Gmail) once it has gone out.
+- **To your PC:** write a note, and Calm Inbox shows it on the PC.
+
+How it behaves:
+
+- **Nothing is lost.** Notes and replies are saved on the phone first, then sent in order. No
+  signal, a timeout or a busy server means it waits and tries again (30 s, then longer each time),
   including after a restart. The inbox ignores repeats, so a retry never shows up twice.
-- **Refused messages** (wrong token, for example) are set aside with the reason and a Retry
-  button, so they do not hold up the rest.
+- **Checks every 15 minutes** (Android's minimum for background work) and whenever the app is
+  opened. The first check after setup is silent, so a month of old messages does not ring at once.
+- **At most 3 notifications at a time**, then a "more messages" summary.
+- **Refused notes or replies** (wrong token, for example) are set aside with the reason and a
+  Retry button, so they do not hold up the rest.
 - **No Google services:** plain HTTPS, so it works through Keeper's firewall.
 - **Setup over USB:** the address and token can be sent from the PC, so the long token is never
   typed on the phone.
 
-## Build
+## Build and test
 
 Open this folder in Android Studio, or:
 
 ```
-gradlew.bat assembleDebug
+gradlew.bat testDebugUnitTest assembleDebug
 ```
 
-The APK is `app/build/outputs/apk/debug/app-debug.apk`.
+The APK is `app/build/outputs/apk/debug/app-debug.apk`. Unit tests cover when the digest is due
+(including midnight and the day the clocks change).
 
 ## Install on a phone locked by Keeper
 
 1. Keeper: long-press the clock, Admin, switch on **Allow app installs**.
-2. `adb install app-debug.apk`
-3. Switch **Allow app installs** off again. Keeper puts Notifications on the home screen, marked online.
+2. `adb install -r app-debug.apk`
+3. Switch **Allow app installs** off again. Keeper puts Notifications on the home screen, marked
+   online, and allows its notifications.
 4. Send the address and phone token:
    ```
    powershell -ExecutionPolicy Bypass -File tools\set-inbox.ps1 -Url https://xxxx.lambda-url.us-east-1.on.aws -Token <phone token>
@@ -41,9 +55,13 @@ release builds accept HTTPS only).
 
 ```
 data/Config.kt         inbox address and token
-data/Outbox.kt         messages on the phone, written before sending
+data/Outbox.kt         notes and replies on the phone, written before sending
+data/Incoming.kt       the phone's copy of its inbox, what was seen and notified
 net/InboxClient.kt     talks to the inbox
-work/SendWorker.kt     sends the outbox in the background, retries when offline
+work/SendWorker.kt     sends notes and replies in the background, retries when offline
+work/FetchWorker.kt    checks for new messages and reply results every 15 minutes
+Notifier.kt            right-away notifications and the 12:00 / 18:00 digest
+DigestClock.kt         when the digest is due
 ConfigReceiver.kt      setup from the PC over USB (only adb can send it)
-ui/MainActivity.kt     write, sent list, settings
+ui/MainActivity.kt     inbox, message and reply, notes to the PC, settings
 ```
