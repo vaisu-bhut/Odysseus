@@ -1,0 +1,27 @@
+{
+  "_about": "Decides what reaches the calm phone. now = notify right away, later = wait for the digest, drop = never sent to the phone. Names and addresses match case-insensitively, and a part of a name is enough ('priya' matches 'Priya Shah').",
+
+  "_people": "People who always come through right away, from any platform.",
+  "people": [],
+
+  "_muted": "People or addresses that never come through.",
+  "muted": [],
+
+  "_urgentWords": "A message that would wait for the digest comes through right away if it contains one of these.",
+  "urgentWords": ["urgent", "asap", "emergency", "call me", "right now"],
+
+  "slack": {
+    "directMessages": "now",
+    "groupMessages": "later",
+    "mentions": "now"
+  },
+
+  "gmail": {
+    "_inbox": "Mail in Gmail's Primary tab.",
+    "inbox": "later",
+    "_dropCategories": "Gmail tabs that never come through.",
+    "dropCategories": ["CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_UPDATES", "CATEGORY_FORUMS"],
+    "_dropBulk": "Drop newsletters and mailing lists (mail with an unsubscribe link or a bulk header).",
+    "dropBulk": true
+  }
+}

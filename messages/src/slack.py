@@ -1,0 +1,112 @@
+"""Slack: a Slack app installed with your user token. Slack's Events API calls us for each new
+message; we keep direct messages, group messages and channel messages that mention you, and
+replies are posted as you."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import html
+import re
+import time
+
+import net
+
+API = "https://slack.com/api/"
+MAX_AGE_SECONDS = 300
+_USER_RE = re.compile(r"<@([A-Z0-9]+)(?:\|[^>]*)?>")
+_LINK_RE = re.compile(r"<(https?://[^|>]+)(?:\|([^>]+))?>")
+_CHANNEL_RE = re.compile(r"<#[A-Z0-9]+\|([^>]+)>")
+_SPECIAL_RE = re.compile(r"<!(here|channel|everyone)(?:\|[^>]*)?>")
+# Message kinds without a person behind them (edits, joins, deletions...). file_share is a real message.
+_KEEP_SUBTYPES = {None, "file_share", "thread_broadcast"}
+# Slack API errors worth trying again.
+TEMPORARY_ERRORS = {"ratelimited", "service_unavailable", "fatal_error", "internal_error", "request_timeout"}
+
+
+def verify(signing_secret: str, headers: dict, body: str, now: float | None = None) -> bool:
+    """Slack signs every request; anything unsigned, wrongly signed or older than 5 minutes is refused."""
+    headers = {k.lower(): v for k, v in headers.items()}
+    timestamp = headers.get("x-slack-request-timestamp", "")
+    signature = headers.get("x-slack-signature", "")
+    if not timestamp.isdigit() or not signature.startswith("v0="):
+        return False
+    if abs((now or time.time()) - int(timestamp)) > MAX_AGE_SECONDS:
+        return False
+    expected = "v0=" + hmac.new(signing_secret.encode(), f"v0:{timestamp}:{body}".encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature)
+
+
+def sign(signing_secret: str, body: str, timestamp: int) -> str:
+    """Used by tests and the local simulator to make requests the way Slack does."""
+    return "v0=" + hmac.new(signing_secret.encode(), f"v0:{timestamp}:{body}".encode(), hashlib.sha256).hexdigest()
+
+
+def keep(event: dict) -> bool:
+    return event.get("type") == "message" and event.get("subtype") in _KEEP_SUBTYPES and not event.get("bot_id")
+
+
+def kind_of(event: dict, me: str) -> str | None:
+    """'dm', 'group' or 'mention'; None for channel chatter that does not mention you."""
+    channel_type = event.get("channel_type")
+    if channel_type == "im":
+        return "dm"
+    if channel_type == "mpim":
+        return "group"
+    if channel_type in ("channel", "group") and me and f"<@{me}" in (event.get("text") or ""):
+        return "mention"
+    return None
+
+
+def readable(text: str, name_of) -> str:
+    """Turns Slack's markup into plain text: <@U123> -> @Priya, <https://x|label> -> label (https://x)."""
+    text = _USER_RE.sub(lambda m: "@" + name_of(m.group(1)), text or "")
+    text = _LINK_RE.sub(lambda m: f"{m.group(2)} ({m.group(1)})" if m.group(2) and m.group(2) != m.group(1) else m.group(1), text)
+    text = _CHANNEL_RE.sub(lambda m: "#" + m.group(1), text)
+    text = _SPECIAL_RE.sub(lambda m: "@" + m.group(1), text)
+    return html.unescape(text).strip()
+
+
+class SlackApi:
+    def __init__(self, user_token: str):
+        self.headers = {"Authorization": f"Bearer {user_token}"}
+
+    def _call(self, method: str, **params) -> dict:
+        reply = net.request("POST", API + method, headers=self.headers, json_body=params, timeout=8)
+        if not isinstance(reply, dict):
+            raise net.HttpError(0, reply, "Unexpected reply from Slack")
+        return reply
+
+    def my_user_id(self) -> str:
+        reply = self._call("auth.test")
+        if not reply.get("ok"):
+            raise net.HttpError(401, reply, "Slack token not accepted: " + str(reply.get("error")))
+        return reply["user_id"]
+
+    def user_name(self, user_id: str) -> str:
+        reply = net.request("GET", API + "users.info?user=" + user_id, headers=self.headers, timeout=8)
+        if not isinstance(reply, dict) or not reply.get("ok"):
+            return user_id
+        user = reply.get("user", {})
+        profile = user.get("profile", {})
+        return profile.get("display_name") or profile.get("real_name") or user.get("real_name") or user.get("name") or user_id
+
+    def channel_name(self, channel_id: str) -> str:
+        reply = net.request("GET", API + "conversations.info?channel=" + channel_id, headers=self.headers, timeout=8)
+        if isinstance(reply, dict) and reply.get("ok"):
+            return reply.get("channel", {}).get("name") or channel_id
+        return channel_id
+
+    def post(self, channel: str, text: str, thread_ts: str | None = None) -> tuple[bool, str, bool]:
+        """Returns (ok, error, temporary)."""
+        params = {"channel": channel, "text": text}
+        if thread_ts:
+            params["thread_ts"] = thread_ts
+        try:
+            reply = self._call("chat.postMessage", **params)
+        except net.HttpError as exc:
+            return False, str(exc), exc.temporary
+        if reply.get("ok"):
+            return True, "", False
+        error = str(reply.get("error", "unknown_error"))
+        return False, error, error in TEMPORARY_ERRORS
