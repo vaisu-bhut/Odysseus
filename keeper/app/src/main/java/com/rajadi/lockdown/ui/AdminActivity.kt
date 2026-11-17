@@ -12,13 +12,17 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -31,16 +35,19 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
 import com.rajadi.lockdown.Keeper
 import com.rajadi.lockdown.enforce.Enforcer
 import com.rajadi.lockdown.enforce.Report
@@ -70,6 +77,9 @@ class AdminActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         keeperEdgeToEdge()
+        // Turning the phone rebuilds the screen; it stays unlocked. Leaving Admin still locks it
+        // (onStop clears this before it is saved), so a reopened or restarted Admin asks again.
+        unlocked = savedInstanceState?.getBoolean(KEY_UNLOCKED) == true
         report = KeeperState(this).lastReport()
         setContent {
             KeeperTheme {
@@ -101,12 +111,21 @@ class AdminActivity : ComponentActivity() {
         if (!isChangingConfigurations) unlocked = false
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_UNLOCKED, unlocked && isChangingConfigurations)
+    }
+
+    private companion object {
+        const val KEY_UNLOCKED = "unlocked"
+    }
+
     @Composable
     private fun AdminScreen() {
         val state = remember(stateVersion) { KeeperState(this) }
         val policy = remember { PolicyStore.get(this) }
         val owner = remember(stateVersion, removed) { Enforcer(this).isDeviceOwner() }
-        var confirmRemove by remember { mutableStateOf(false) }
+        var confirmRemove by rememberSaveable { mutableStateOf(false) }
 
         LazyColumn(Modifier.page(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             item {
@@ -164,7 +183,7 @@ class AdminActivity : ComponentActivity() {
                         )
                     }
                     if (policy.debugMode && policy.radios.wifi == WifiMode.OFF) {
-                        Toggle("Wi-Fi for testing", "Uses Wi-Fi networks saved before locking. Apps stay firewalled. For phones without working mobile data.", state.allowWifi) {
+                        Toggle("Wi-Fi for testing", "Uses Wi-Fi networks saved before locking. Apps stay firewalled. For phones without working mobile data.", state.allowWifi, enabled = !working) {
                             state.allowWifi = it
                             reapply("wifi for testing: $it")
                         }
@@ -248,6 +267,7 @@ class AdminActivity : ComponentActivity() {
             title,
             if (until > 0) "On until ${timeText(until)}. $detail" else "$detail Closes by itself after $minutes min.",
             until > 0,
+            enabled = !working,
         ) { on ->
             if (on) {
                 state.open(window, minutes)
@@ -257,7 +277,9 @@ class AdminActivity : ComponentActivity() {
                 state.close(window)
             }
             reapply("${window.key}: " + if (on) "open for $minutes min" else "closed") {
-                if (on) openSettingsFor(window)
+                // Only if Admin is still on screen and the window is still open when the pass ends.
+                val shown = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                if (on && shown && KeeperState(this).openUntil(window) > 0) openSettingsFor(window)
             }
         }
     }
@@ -335,12 +357,13 @@ class AdminActivity : ComponentActivity() {
 }
 
 @Composable
-private fun Toggle(title: String, detail: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    // The whole row is the switch, so the text can be tapped too.
+private fun Toggle(title: String, detail: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
+    // The whole row is the switch, so the text can be tapped too. While a pass is running every
+    // switch waits, so a quick on-off cannot leave a Settings page open behind it.
     Row(
         Modifier
             .fillMaxWidth()
-            .toggleable(value = checked, role = Role.Switch, onValueChange = onChange)
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onChange)
             .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -349,7 +372,7 @@ private fun Toggle(title: String, detail: String, checked: Boolean, onChange: (B
             Text(detail, color = KeeperColors.dim, fontSize = 13.sp)
         }
         Spacer(Modifier.width(12.dp))
-        Switch(checked = checked, onCheckedChange = null)
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
     HorizontalDivider(color = KeeperColors.line)
 }
@@ -390,7 +413,45 @@ private fun PinGate(onUnlocked: () -> Unit) {
     var checking by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
-    Column(Modifier.page(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    fun submit() {
+        if (checking) return
+        // The PIN hash is deliberately slow, so it runs off the main thread.
+        if (creating) {
+            when {
+                pin.length < AdminPin.MIN_LENGTH -> message = "Use at least ${AdminPin.MIN_LENGTH} digits."
+                pin != confirm -> message = "The two PINs do not match."
+                else -> {
+                    checking = true
+                    val chosen = pin
+                    scope.launch {
+                        withContext(Dispatchers.Default) { AdminPin.set(context, chosen) }
+                        checking = false
+                        onUnlocked()
+                    }
+                }
+            }
+        } else {
+            val wait = AdminPin.lockedFor(context)
+            if (wait > 0) {
+                message = "Too many wrong tries. Try again in ${wait / 60000 + 1} min."
+            } else {
+                checking = true
+                val entered = pin
+                scope.launch {
+                    val ok = withContext(Dispatchers.Default) { AdminPin.check(context, entered) }
+                    checking = false
+                    if (ok) {
+                        onUnlocked()
+                    } else {
+                        pin = ""
+                        message = "Wrong PIN."
+                    }
+                }
+            }
+        }
+    }
+
+    Column(Modifier.page().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(if (creating) "Create an Admin PIN" else "Admin PIN", color = KeeperColors.ink, fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
         Text(
             if (creating) "At least ${AdminPin.MIN_LENGTH} digits. Give it to someone you trust if you want the lock to hold against yourself."
@@ -398,62 +459,32 @@ private fun PinGate(onUnlocked: () -> Unit) {
             color = KeeperColors.dim,
             fontSize = 15.sp,
         )
-        PinField("PIN", pin) { pin = it }
-        if (creating) PinField("Confirm PIN", confirm) { confirm = it }
+        // Enter on the keyboard moves to the next box, and from the last one unlocks.
+        PinField("PIN", pin, last = !creating, onDone = ::submit) { pin = it }
+        if (creating) PinField("Confirm PIN", confirm, last = true, onDone = ::submit) { confirm = it }
         if (message.isNotEmpty()) Text(message, color = KeeperColors.warn, fontSize = 14.sp)
         Button(
-            onClick = {
-                // The PIN hash is deliberately slow, so it runs off the main thread.
-                if (creating) {
-                    when {
-                        pin.length < AdminPin.MIN_LENGTH -> message = "Use at least ${AdminPin.MIN_LENGTH} digits."
-                        pin != confirm -> message = "The two PINs do not match."
-                        else -> {
-                            checking = true
-                            val chosen = pin
-                            scope.launch {
-                                withContext(Dispatchers.Default) { AdminPin.set(context, chosen) }
-                                checking = false
-                                onUnlocked()
-                            }
-                        }
-                    }
-                } else {
-                    val wait = AdminPin.lockedFor(context)
-                    if (wait > 0) {
-                        message = "Too many wrong tries. Try again in ${wait / 60000 + 1} min."
-                    } else {
-                        checking = true
-                        val entered = pin
-                        scope.launch {
-                            val ok = withContext(Dispatchers.Default) { AdminPin.check(context, entered) }
-                            checking = false
-                            if (ok) {
-                                onUnlocked()
-                            } else {
-                                pin = ""
-                                message = "Wrong PIN."
-                            }
-                        }
-                    }
-                }
-            },
+            onClick = ::submit,
             enabled = !checking,
-            modifier = Modifier.fillMaxWidth().height(50.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
             shape = RoundedCornerShape(10.dp),
         ) { Text(if (checking) "Checking..." else if (creating) "Save PIN" else "Unlock") }
     }
 }
 
 @Composable
-private fun PinField(label: String, value: String, onChange: (String) -> Unit) {
+private fun PinField(label: String, value: String, last: Boolean, onDone: () -> Unit, onChange: (String) -> Unit) {
     OutlinedTextField(
         value = value,
         onValueChange = { text -> onChange(text.filter { it.isDigit() }.take(12)) },
         label = { Text(label) },
         singleLine = true,
         visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.NumberPassword,
+            imeAction = if (last) ImeAction.Done else ImeAction.Next,
+        ),
+        keyboardActions = KeyboardActions(onDone = { onDone() }),
         modifier = Modifier.fillMaxWidth(),
     )
 }

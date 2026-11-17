@@ -52,13 +52,16 @@
             </intent-filter>
         </activity>
 
+        <!-- The keyboard shrinks the page instead of covering the PIN box and Unlock. -->
         <activity
             android:name=".ui.AdminActivity"
-            android:exported="false" />
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
 
         <activity
             android:name=".ui.SettingsActivity"
-            android:exported="false" />
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
 
         <receiver
             android:name=".admin.KeeperAdminReceiver"

@@ -9,7 +9,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.rememberScrollState
@@ -42,6 +43,7 @@ class SettingsActivity : ComponentActivity() {
         setContent { KeeperTheme { SettingsScreen() } }
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun SettingsScreen() {
         val audio = remember { getSystemService(AudioManager::class.java) }
@@ -81,21 +83,27 @@ class SettingsActivity : ComponentActivity() {
                     mutableIntStateOf(Settings.System.getInt(contentResolver, Settings.System.SCREEN_OFF_TIMEOUT, 30_000))
                 }
                 Label("Screen turns off after")
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Wraps onto a second line with a large font instead of squeezing "2 min" apart.
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(15_000 to "15 s", 30_000 to "30 s", 60_000 to "1 min", 120_000 to "2 min").forEach { (ms, text) ->
                         FilterChip(
                             selected = timeout == ms,
                             onClick = {
                                 if (runCatching { dpm.setSystemSetting(admin, Settings.System.SCREEN_OFF_TIMEOUT, ms.toString()) }.isSuccess) timeout = ms
                             },
-                            label = { Text(text) },
+                            label = { Text(text, maxLines = 1, softWrap = false) },
                         )
                     }
                 }
             }
 
             Spacer(Modifier.height(24.dp))
-            val online = FirewallConfig.load(this@SettingsActivity)
+            // App names, not package names.
+            val online = remember {
+                FirewallConfig.load(this@SettingsActivity).map { pkg ->
+                    runCatching { packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString() }.getOrDefault(pkg)
+                }
+            }
             Text(
                 "Keeper ${BuildConfig.VERSION_NAME}  ·  Android ${Build.VERSION.RELEASE}",
                 color = KeeperColors.dim,
@@ -118,8 +126,10 @@ class SettingsActivity : ComponentActivity() {
             value = value,
             onValueChange = { value = it },
             onValueChangeFinished = {
-                // Changing the ringtone volume can be refused while Do Not Disturb is on.
+                // Changing the ringtone volume can be refused while Do Not Disturb is on: the
+                // slider then goes back to what Android actually kept.
                 runCatching { audio.setStreamVolume(stream, value.toInt(), 0) }
+                value = audio.getStreamVolume(stream).toFloat()
             },
             valueRange = 0f..max.toFloat(),
             steps = (max - 1).coerceAtLeast(0),

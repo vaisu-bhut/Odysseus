@@ -4,12 +4,20 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.LocalOverscrollFactory
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
@@ -75,3 +83,22 @@ fun Modifier.page(): Modifier = this
     .background(KeeperColors.night)
     .windowInsetsPadding(WindowInsets.safeDrawing)
     .padding(horizontal = 24.dp, vertical = 20.dp)
+
+/**
+ * A page whose [bottom] sits at the foot of the screen when everything fits, and that scrolls as
+ * one piece when it does not (a large font, the phone turned), so nothing is ever squeezed out.
+ */
+@Composable
+fun FitOrScroll(
+    scroll: ScrollState = rememberScrollState(),
+    top: @Composable ColumnScope.() -> Unit,
+    bottom: @Composable ColumnScope.() -> Unit,
+) {
+    BoxWithConstraints(Modifier.page()) {
+        Column(Modifier.verticalScroll(scroll).heightIn(min = maxHeight)) {
+            top()
+            Spacer(Modifier.weight(1f))
+            bottom()
+        }
+    }
+}
