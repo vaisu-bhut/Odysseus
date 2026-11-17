@@ -56,7 +56,8 @@ object Notes {
     fun addVoice(context: Context, id: String, durationMs: Long, caption: String): Note {
         val now = System.currentTimeMillis()
         val note = Note(id, NoteKind.VOICE, caption.take(NoteLogic.MAX_TEXT), now, now, version = 1, durationMs = durationMs)
-        mutate(context) { it + note }
+        // Saving twice (a double tap) keeps one note: two with the same id would break the list.
+        mutate(context) { list -> if (list.any { it.id == id }) list else list + note }
         return note
     }
 

@@ -13,6 +13,7 @@ import com.rajadi.lockdown.notes.data.Config
 import com.rajadi.lockdown.notes.data.NoteKind
 import com.rajadi.lockdown.notes.data.NoteLogic
 import com.rajadi.lockdown.notes.data.Notes
+import com.rajadi.lockdown.notes.data.SyncStatus
 import com.rajadi.lockdown.notes.net.NotesClient
 import com.rajadi.lockdown.notes.net.SyncResult
 import kotlinx.coroutines.Dispatchers
@@ -32,8 +33,15 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         val config = Config.load(ctx) ?: return@withContext Result.success()
         val client = NotesClient(config)
         Notes.ensureLoaded(ctx)
+        fun retry(reason: String): Result {
+            SyncStatus.record(ctx, reason)
+            return Result.retry()
+        }
         repeat(MAX_PER_RUN) {
-            val next = NoteLogic.nextToSync(Notes.items.value) ?: return@withContext Result.success()
+            val next = NoteLogic.nextToSync(Notes.items.value) ?: run {
+                SyncStatus.record(ctx, null)
+                return@withContext Result.success()
+            }
             if (next.kind == NoteKind.VOICE && !next.deleted && !next.audioUploaded) {
                 val file = Notes.audioFile(ctx, next.id)
                 if (!file.exists()) {
@@ -46,7 +54,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                         Notes.setError(ctx, next.id, r.reason)
                         return@repeat
                     }
-                    is SyncResult.RetryLater -> return@withContext Result.retry()
+                    is SyncResult.RetryLater -> return@withContext retry(r.reason)
                 }
             }
             // Read it again: it may have been edited while the recording was uploading.
@@ -56,7 +64,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 is SyncResult.Rejected -> Notes.setError(ctx, current.id, r.reason)
                 is SyncResult.RetryLater -> {
                     if (r.reupload) Notes.markNotUploaded(ctx, current.id)
-                    return@withContext Result.retry()
+                    return@withContext retry(r.reason)
                 }
             }
         }

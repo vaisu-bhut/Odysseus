@@ -12,6 +12,13 @@ two apps allowed online, and gives it the microphone.
 - **Restore** (Settings): a new or reset phone gets every note and recording back from the service.
 
 How it behaves:
+- **Works before it is set up.** It opens on the list even with no notes address; notes stay on the
+  phone until Settings has one. Every screen has Back, and every screen scrolls, so nothing is out
+  of reach with a large font, the phone turned, or the keyboard open.
+- **A recording is never lost by accident.** Back stops it and keeps it; Discard asks first; leaving
+  the app (Home, the power button, a call) stops it and saves it as a note. The screen stays on
+  while recording. Voice notes play, pause and carry on.
+- **Says why it is waiting.** "2 changes waiting to sync. Waiting for signal (last try 4:10 PM)".
 - **Nothing is lost.** Everything is saved on the phone first, then synced in order. No signal, a
   timeout or a busy service means it waits and tries again (30 s, then longer each time),
   including after a restart. A new change starts a fresh try at once.

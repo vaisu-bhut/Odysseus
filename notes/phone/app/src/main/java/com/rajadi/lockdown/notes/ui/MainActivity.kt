@@ -16,6 +16,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,11 +25,16 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -48,13 +55,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.rajadi.lockdown.notes.audio.Player
 import com.rajadi.lockdown.notes.audio.Recorder
 import com.rajadi.lockdown.notes.data.Config
@@ -63,12 +76,17 @@ import com.rajadi.lockdown.notes.data.NoteKind
 import com.rajadi.lockdown.notes.data.NoteLogic
 import com.rajadi.lockdown.notes.data.Notes
 import com.rajadi.lockdown.notes.data.NotesConfig
+import com.rajadi.lockdown.notes.data.SyncStatus
 import com.rajadi.lockdown.notes.net.NotesClient
 import com.rajadi.lockdown.notes.work.SyncWorker
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.IOException
 import java.util.Date
 
@@ -77,6 +95,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         darkEdgeToEdge()
         Notes.ensureLoaded(this)
+        SyncStatus.ensureLoaded(this)
         // Anything not yet on the server goes as soon as there is signal.
         if (NoteLogic.nextToSync(Notes.items.value) != null) SyncWorker.enqueue(this)
         setContent { NotesTheme { NotesApp() } }
@@ -91,10 +110,14 @@ private const val SETTINGS = "settings"
 private const val EDIT = "edit:"
 private const val VOICE = "voice:"
 
+/**
+ * Every screen has a way back (a button at the top left, and the system Back), nothing needs
+ * setting up before notes can be written, and every screen scrolls, so nothing is out of reach
+ * with a large font, the phone turned, or the keyboard open.
+ */
 @Composable
 private fun NotesApp() {
-    val context = LocalContext.current
-    var screen by rememberSaveable { mutableStateOf(if (Config.load(context) == null) SETTINGS else LIST) }
+    var screen by rememberSaveable { mutableStateOf(LIST) }
     val back = { screen = LIST }
     when {
         screen == LIST -> ListScreen(
@@ -105,9 +128,9 @@ private fun NotesApp() {
         )
         screen == NEW -> EditScreen(null, onDone = back)
         screen.startsWith(EDIT) -> EditScreen(screen.removePrefix(EDIT), onDone = back)
-        screen == RECORD -> RecordScreen(onDone = back)
+        screen == RECORD -> RecordScreen(onDone = back, onKeptInBackground = { screen = VOICE + it })
         screen.startsWith(VOICE) -> VoiceScreen(screen.removePrefix(VOICE), onDone = back)
-        else -> SettingsScreen(canCancel = Config.load(context) != null, onDone = back)
+        else -> SettingsScreen(onDone = back)
     }
 }
 
@@ -118,63 +141,77 @@ private fun ListScreen(onOpen: (Note) -> Unit, onWrite: () -> Unit, onRecord: ()
     val all by Notes.items.collectAsState()
     var query by rememberSaveable { mutableStateOf("") }
     val shown = remember(all, query) { NoteLogic.visible(all, query) }
+    val anyNotes = all.any { !it.deleted }
 
-    Column(Modifier.page(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Notes", color = NotesColors.ink, fontSize = 26.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.weight(1f))
-            TextButton(onClick = onSettings) { Text("Settings", color = NotesColors.dim) }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(onClick = onWrite, modifier = Modifier.weight(1f).height(54.dp), shape = RoundedCornerShape(12.dp)) {
-                Text("Write", fontSize = 17.sp)
-            }
-            OutlinedButton(onClick = onRecord, modifier = Modifier.weight(1f).height(54.dp), shape = RoundedCornerShape(12.dp)) {
-                Text("Record", fontSize = 17.sp, color = NotesColors.ink)
+    // One list for everything, so the notes are never squeezed out by the buttons above them.
+    LazyColumn(Modifier.page()) {
+        item(key = "head") {
+            Row(Modifier.padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Notes", color = NotesColors.ink, fontSize = 26.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                TextButton(onClick = onSettings) { Text("Settings", color = NotesColors.dim, maxLines = 1) }
             }
         }
-        if (all.any { !it.deleted }) {
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                placeholder = { Text("Search") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
+        item(key = "actions") {
+            Row(Modifier.padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(onClick = onWrite, modifier = Modifier.weight(1f).heightIn(min = 54.dp), shape = RoundedCornerShape(12.dp)) {
+                    Text("Write", fontSize = 17.sp, maxLines = 1)
+                }
+                OutlinedButton(onClick = onRecord, modifier = Modifier.weight(1f).heightIn(min = 54.dp), shape = RoundedCornerShape(12.dp)) {
+                    Text("Record", fontSize = 17.sp, color = NotesColors.ink, maxLines = 1)
+                }
+            }
         }
-        SyncLine(all)
+        if (anyNotes) {
+            item(key = "search") {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("Search") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                )
+            }
+        }
+        item(key = "sync") { SyncLine(all, onSettings) }
         when {
-            all.none { !it.deleted } -> Text("No notes yet. Write one, or record one.", color = NotesColors.dim, fontSize = 15.sp)
-            shown.isEmpty() -> Text("No notes match.", color = NotesColors.dim, fontSize = 15.sp)
+            !anyNotes -> item(key = "empty") { Text("No notes yet. Write one, or record one.", color = NotesColors.dim, fontSize = 15.sp) }
+            shown.isEmpty() -> item(key = "none") { Text("No notes match.", color = NotesColors.dim, fontSize = 15.sp) }
         }
-        LazyColumn {
-            items(shown, key = { it.id }) { note ->
-                NoteRow(note, onClick = { onOpen(note) })
-                HorizontalDivider(color = NotesColors.line)
-            }
+        items(shown, key = { it.id }) { note ->
+            NoteRow(note, onClick = { onOpen(note) })
+            HorizontalDivider(color = NotesColors.line)
         }
     }
 }
 
 @Composable
-private fun SyncLine(all: List<Note>) {
+private fun SyncLine(all: List<Note>, onSettings: () -> Unit) {
     val context = LocalContext.current
+    val last by SyncStatus.last.collectAsState()
     val waiting = NoteLogic.waiting(all)
     val refused = all.firstOrNull { !it.synced && it.syncError != null }
+    val spaced = Modifier.padding(bottom = 10.dp)
     when {
-        Config.load(context) == null ->
-            Text("Not set up yet: notes stay on this phone until Settings has the notes address.", color = NotesColors.warn, fontSize = 13.sp)
-        refused != null -> Row(verticalAlignment = Alignment.CenterVertically) {
+        Config.load(context) == null -> Row(spaced, verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Not set up yet: notes stay on this phone until Settings has the notes address.",
+                color = NotesColors.warn, fontSize = 13.sp, modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onSettings) { Text("Set up", maxLines = 1) }
+        }
+        refused != null -> Row(spaced, verticalAlignment = Alignment.CenterVertically) {
             Text("Not synced: ${refused.syncError}", color = NotesColors.fail, fontSize = 13.sp, modifier = Modifier.weight(1f))
             TextButton(onClick = {
                 Notes.clearErrors(context)
                 SyncWorker.enqueue(context)
-            }) { Text("Retry") }
+            }) { Text("Retry", maxLines = 1) }
         }
-        waiting > 0 -> Text(
-            if (waiting == 1) "1 change waiting to sync" else "$waiting changes waiting to sync",
-            color = NotesColors.dim, fontSize = 13.sp,
-        )
+        waiting > 0 -> {
+            val count = if (waiting == 1) "1 change waiting to sync" else "$waiting changes waiting to sync"
+            val why = last?.let { t -> t.problem?.let { "$it (last try ${shortTime(context, t.at)})" } }
+            Text(if (why == null) count else "$count. $why", color = NotesColors.dim, fontSize = 13.sp, modifier = spaced)
+        }
         else -> Unit
     }
 }
@@ -198,7 +235,7 @@ private fun NoteRow(note: Note, onClick: () -> Unit) {
         }
         Spacer(Modifier.width(10.dp))
         Column(horizontalAlignment = Alignment.End) {
-            Text(time, color = NotesColors.dim, fontSize = 12.sp)
+            Text(time, color = NotesColors.dim, fontSize = 12.sp, maxLines = 1)
             if (!note.synced) {
                 // Not on the server yet (amber), or refused (red).
                 Spacer(Modifier.height(5.dp))
@@ -215,6 +252,8 @@ private fun EditScreen(id: String?, onDone: () -> Unit) {
     val context = LocalContext.current
     val noteId = rememberSaveable { id ?: Notes.newId() }
     val existing = remember(noteId) { Notes.get(context, noteId) }
+    val all by Notes.items.collectAsState()
+    val stored = all.firstOrNull { it.id == noteId && !it.deleted }
     var text by rememberSaveable { mutableStateOf(existing?.text ?: "") }
     var confirmDelete by remember { mutableStateOf(false) }
     var gone by remember { mutableStateOf(false) }
@@ -237,9 +276,15 @@ private fun EditScreen(id: String?, onDone: () -> Unit) {
         save(sync = false)
     }
     DisposableEffect(Unit) { onDispose { save(sync = true) } }
+    // Leaving the app with the note open (Home, the power button) saves and syncs it too.
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { save(sync = true) }
     BackHandler {
-        save(sync = true)
-        onDone()
+        if (confirmDelete) {
+            confirmDelete = false
+        } else {
+            save(sync = true)
+            onDone()
+        }
     }
 
     Column(Modifier.page(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -247,23 +292,26 @@ private fun EditScreen(id: String?, onDone: () -> Unit) {
             TextButton(onClick = {
                 save(sync = true)
                 onDone()
-            }) { Text("Done", color = NotesColors.accent, fontSize = 16.sp) }
+            }) { Text("Done", color = NotesColors.accent, fontSize = 16.sp, maxLines = 1) }
             Spacer(Modifier.weight(1f))
-            if (Notes.get(context, noteId) != null) {
-                TextButton(onClick = { confirmDelete = true }) { Text("Delete", color = NotesColors.fail) }
+            if (stored != null) {
+                TextButton(onClick = { confirmDelete = true }) { Text("Delete", color = NotesColors.fail, maxLines = 1) }
             }
         }
         if (confirmDelete) {
-            DeleteConfirm(
-                onDelete = {
+            Confirm(
+                question = "Delete this note? It goes from this phone and from your PC.",
+                yes = "Delete",
+                onYes = {
                     gone = true
                     Notes.delete(context, noteId)
                     SyncWorker.enqueue(context)
                     onDone()
                 },
-                onKeep = { confirmDelete = false },
+                onNo = { confirmDelete = false },
             )
         }
+        // The text box scrolls inside itself and shrinks above the keyboard.
         OutlinedTextField(
             value = text,
             onValueChange = { text = it.take(NoteLogic.MAX_TEXT) },
@@ -277,54 +325,78 @@ private fun EditScreen(id: String?, onDone: () -> Unit) {
     }
 }
 
+/** Asks before anything that cannot be undone. */
 @Composable
-private fun DeleteConfirm(onDelete: () -> Unit, onKeep: () -> Unit) {
+private fun Confirm(question: String, yes: String, onYes: () -> Unit, onNo: () -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Delete this note? It goes from this phone and from your PC.", color = NotesColors.warn, fontSize = 14.sp)
+        Text(question, color = NotesColors.warn, fontSize = 14.sp)
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedButton(onClick = onKeep, modifier = Modifier.weight(1f)) { Text("Keep") }
+            OutlinedButton(onClick = onNo, modifier = Modifier.weight(1f)) { Text("Keep", maxLines = 1) }
             Button(
-                onClick = onDelete,
+                onClick = onYes,
                 colors = ButtonDefaults.buttonColors(containerColor = NotesColors.fail),
                 modifier = Modifier.weight(1f),
-            ) { Text("Delete") }
+            ) { Text(yes, maxLines = 1) }
         }
     }
 }
 
 // ---------------------------------------------------------------------- recording
 
+private const val READY = "ready"
+private const val RECORDING = "recording"
+private const val DONE = "done"
+
+/**
+ * A recording is never lost by accident: Back stops it and keeps it, Discard asks first, and
+ * leaving the app (Home, the power button, a call) stops it and saves it as a note. The screen
+ * stays on while recording.
+ */
 @Composable
-private fun RecordScreen(onDone: () -> Unit) {
+private fun RecordScreen(onDone: () -> Unit, onKeptInBackground: (String) -> Unit) {
     val context = LocalContext.current
     val recorder = remember { Recorder(context) }
-    val player = remember { Player() }
     val id = rememberSaveable { Notes.newId() }
-    var phase by rememberSaveable { mutableStateOf("ready") } // ready, recording, done
+    var phase by rememberSaveable { mutableStateOf(READY) }
     var durationMs by rememberSaveable { mutableStateOf(0L) }
     var caption by rememberSaveable { mutableStateOf("") }
+    var kept by rememberSaveable { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var elapsed by remember { mutableLongStateOf(0L) }
-    var playing by remember { mutableStateOf(false) }
+    var confirmDiscard by remember { mutableStateOf(false) }
 
     fun stop() {
         val length = recorder.stop()
         if (length == null || length < 700) {
             message = "That was too short to keep. Try again."
-            phase = "ready"
+            phase = READY
         } else {
             durationMs = length
-            phase = "done"
+            phase = DONE
         }
     }
 
     fun start() {
         message = ""
         if (recorder.start(Notes.audioFile(context, id), onLimit = { stop() })) {
-            phase = "recording"
+            phase = RECORDING
         } else {
             message = "Could not use the microphone. Another app may be using it."
         }
+    }
+
+    fun keep(): Boolean {
+        if (kept) return false
+        kept = true
+        Notes.addVoice(context, id, durationMs, caption.trim())
+        SyncWorker.enqueue(context)
+        return true
+    }
+
+    fun discard() {
+        recorder.cancel()
+        Notes.audioFile(context, id).delete()
+        onDone()
     }
 
     val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -335,99 +407,197 @@ private fun RecordScreen(onDone: () -> Unit) {
         }
     }
 
-    fun discard() {
-        recorder.cancel()
-        player.stop()
-        Notes.audioFile(context, id).delete()
-        onDone()
+    // Android closed the app mid-recording: the half-made file cannot be played.
+    LaunchedEffect(Unit) {
+        if (phase == RECORDING && !recorder.recording) {
+            Notes.audioFile(context, id).delete()
+            phase = READY
+            message = "The recording was interrupted. Try again."
+        }
     }
-
     LaunchedEffect(phase) {
-        while (phase == "recording") {
+        while (phase == RECORDING) {
             elapsed = recorder.elapsedMs
             delay(250)
         }
     }
+    val view = LocalView.current
+    DisposableEffect(phase) {
+        view.keepScreenOn = phase == RECORDING
+        onDispose { view.keepScreenOn = false }
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        if (phase == RECORDING) stop()
+        if (phase == DONE && keep()) onKeptInBackground(id)
+    }
     DisposableEffect(Unit) {
         onDispose {
-            player.stop()
-            // Leaving mid-recording keeps nothing half-made.
-            if (recorder.recording) recorder.cancel()
+            // Never left running or half-made: a recording still going is stopped and kept.
+            if (recorder.recording) {
+                val length = recorder.stop()
+                if (length != null && length >= 700 && !kept) {
+                    durationMs = length
+                    keep()
+                }
+            }
         }
     }
     BackHandler {
-        if (phase == "done") {
-            // Going back after recording keeps it: a note is easy to delete and hard to say again.
-            player.stop()
-            Notes.addVoice(context, id, durationMs, caption.trim())
-            SyncWorker.enqueue(context)
-            onDone()
-        } else {
-            discard()
+        when {
+            confirmDiscard -> confirmDiscard = false
+            phase == RECORDING -> stop()
+            phase == DONE -> {
+                // Going back after recording keeps it: a note is easy to delete and hard to say again.
+                keep()
+                onDone()
+            }
+            else -> onDone()
         }
     }
 
-    Column(Modifier.page(), verticalArrangement = Arrangement.spacedBy(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { discard() }) { Text(if (phase == "done") "Discard" else "Cancel", color = NotesColors.dim) }
-            Spacer(Modifier.weight(1f))
+    Column(
+        Modifier.page().verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+            when (phase) {
+                READY -> TextButton(onClick = onDone) { Text("Cancel", color = NotesColors.dim, maxLines = 1) }
+                DONE -> TextButton(onClick = { confirmDiscard = true }) { Text("Discard", color = NotesColors.dim, maxLines = 1) }
+                // While recording, Stop (or Back) is the way out, and it keeps the recording.
+                else -> Unit
+            }
+        }
+        if (confirmDiscard) {
+            Confirm(
+                question = "Discard this recording? It cannot be brought back.",
+                yes = "Discard",
+                onYes = { discard() },
+                onNo = { confirmDiscard = false },
+            )
         }
         Text(
             when (phase) {
-                "recording" -> NoteLogic.duration(elapsed)
-                "done" -> NoteLogic.duration(durationMs)
+                RECORDING -> NoteLogic.duration(elapsed)
+                DONE -> NoteLogic.duration(durationMs)
                 else -> "Voice note"
             },
-            color = NotesColors.ink, fontSize = 40.sp, fontWeight = FontWeight.Light,
+            color = NotesColors.ink, fontSize = 40.sp, fontWeight = FontWeight.Light, maxLines = 1,
         )
         when (phase) {
-            "ready" -> {
-                Button(
-                    onClick = {
-                        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) start()
-                        else askMic.launch(Manifest.permission.RECORD_AUDIO)
-                    },
-                    shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(containerColor = NotesColors.fail),
-                    modifier = Modifier.size(132.dp),
-                ) { Text("Record", fontSize = 18.sp, color = NotesColors.night) }
+            READY -> {
+                RoundButton("Record", NotesColors.fail) {
+                    if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) start()
+                    else askMic.launch(Manifest.permission.RECORD_AUDIO)
+                }
                 Text("Up to ${Recorder.MAX_MS / 60000} minutes.", color = NotesColors.dim, fontSize = 13.sp)
             }
-            "recording" -> Button(
-                onClick = { stop() },
-                shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(containerColor = NotesColors.ink),
-                modifier = Modifier.size(132.dp),
-            ) { Text("Stop", fontSize = 18.sp, color = NotesColors.night) }
+            RECORDING -> {
+                RoundButton("Stop", NotesColors.ink) { stop() }
+                Text("Stops by itself at ${Recorder.MAX_MS / 60000} minutes.", color = NotesColors.dim, fontSize = 13.sp)
+            }
             else -> {
-                OutlinedButton(onClick = {
-                    if (playing) {
-                        player.stop()
-                        playing = false
-                    } else {
-                        playing = player.play(Notes.audioFile(context, id)) { playing = false }
-                    }
-                }) { Text(if (playing) "Stop" else "Play it back", color = NotesColors.ink) }
+                PlayControls(Notes.audioFile(context, id), durationMs)
                 OutlinedTextField(
                     value = caption,
                     onValueChange = { caption = it.take(NoteLogic.MAX_TEXT) },
                     label = { Text("Caption (optional)") },
+                    maxLines = 6,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 90.dp),
                 )
                 Button(
                     onClick = {
-                        player.stop()
-                        Notes.addVoice(context, id, durationMs, caption.trim())
-                        SyncWorker.enqueue(context)
+                        keep()
                         onDone()
                     },
-                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                     shape = RoundedCornerShape(12.dp),
-                ) { Text("Save", fontSize = 17.sp) }
+                ) { Text("Save", fontSize = 17.sp, maxLines = 1) }
             }
         }
         if (message.isNotEmpty()) Text(message, color = NotesColors.warn, fontSize = 14.sp)
     }
+}
+
+/** Round at normal text sizes; grows into a pill with a large font rather than breaking the word. */
+@Composable
+private fun RoundButton(text: String, color: Color, onClick: () -> Unit) {
+    Button(
+        onClick = onClick,
+        shape = CircleShape,
+        colors = ButtonDefaults.buttonColors(containerColor = color),
+        modifier = Modifier.sizeIn(minWidth = 132.dp, minHeight = 132.dp),
+    ) { Text(text, fontSize = 18.sp, color = NotesColors.night, maxLines = 1, softWrap = false) }
+}
+
+/**
+ * Play, pause and carry on, with how far it has got. Playback stops when the app is left, and
+ * the screen stays on while it plays.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PlayControls(file: File, durationMs: Long) {
+    val player = remember { Player() }
+    var state by remember { mutableStateOf("stopped") } // stopped, playing, paused
+    var position by remember { mutableLongStateOf(0L) }
+    var failed by remember { mutableStateOf(false) }
+
+    fun ended() {
+        state = "stopped"
+        position = 0
+    }
+
+    LaunchedEffect(state) {
+        while (state == "playing") {
+            position = player.positionMs
+            delay(250)
+        }
+    }
+    val view = LocalView.current
+    DisposableEffect(state) {
+        view.keepScreenOn = state == "playing"
+        onDispose { view.keepScreenOn = false }
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        player.stop()
+        ended()
+    }
+    DisposableEffect(Unit) { onDispose { player.stop() } }
+
+    val available = file.exists()
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(
+            onClick = {
+                failed = false
+                when (state) {
+                    "playing" -> {
+                        player.pause()
+                        state = "paused"
+                    }
+                    "paused" -> state = if (player.resume()) "playing" else "stopped"
+                    else -> if (player.play(file) { ended() }) state = "playing" else failed = true
+                }
+            },
+            enabled = available,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.heightIn(min = 52.dp),
+        ) { Text(if (state == "playing") "Pause" else "Play", fontSize = 17.sp, maxLines = 1) }
+        if (state == "paused") {
+            OutlinedButton(
+                onClick = {
+                    player.stop()
+                    ended()
+                },
+                modifier = Modifier.heightIn(min = 52.dp),
+            ) { Text("From the start", color = NotesColors.ink, maxLines = 1) }
+        }
+        Text(
+            if (state == "stopped") NoteLogic.duration(durationMs) else NoteLogic.duration(position) + " / " + NoteLogic.duration(durationMs),
+            color = NotesColors.ink, fontSize = 20.sp, maxLines = 1,
+            modifier = Modifier.align(Alignment.CenterVertically),
+        )
+    }
+    if (failed) Text("This recording cannot be played.", color = NotesColors.warn, fontSize = 13.sp)
 }
 
 // ---------------------------------------------------------------------- a voice note
@@ -437,79 +607,64 @@ private fun VoiceScreen(id: String, onDone: () -> Unit) {
     val context = LocalContext.current
     val all by Notes.items.collectAsState()
     val note = all.firstOrNull { it.id == id && !it.deleted }
-    val player = remember { Player() }
-    var playing by remember { mutableStateOf(false) }
     var caption by rememberSaveable { mutableStateOf(note?.text ?: "") }
     var confirmDelete by remember { mutableStateOf(false) }
     var gone by remember { mutableStateOf(false) }
 
     fun save() {
-        if (gone || note == null) return
-        if (caption.trimEnd() != note.text) {
+        if (gone) return
+        val current = Notes.get(context, id)?.takeIf { !it.deleted } ?: return
+        if (caption.trimEnd() != current.text) {
             Notes.updateText(context, id, caption.trimEnd())
             SyncWorker.enqueue(context)
         }
     }
-    DisposableEffect(Unit) {
-        onDispose {
-            player.stop()
+    DisposableEffect(Unit) { onDispose { save() } }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { save() }
+    BackHandler {
+        if (confirmDelete) {
+            confirmDelete = false
+        } else {
             save()
+            onDone()
         }
     }
-    BackHandler {
-        save()
-        onDone()
-    }
 
-    Column(Modifier.page(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(Modifier.page().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = {
                 save()
                 onDone()
-            }) { Text("Done", color = NotesColors.accent, fontSize = 16.sp) }
+            }) { Text("Done", color = NotesColors.accent, fontSize = 16.sp, maxLines = 1) }
             Spacer(Modifier.weight(1f))
-            if (note != null) TextButton(onClick = { confirmDelete = true }) { Text("Delete", color = NotesColors.fail) }
+            if (note != null) TextButton(onClick = { confirmDelete = true }) { Text("Delete", color = NotesColors.fail, maxLines = 1) }
         }
         if (note == null) {
             Text("This note is no longer on the phone.", color = NotesColors.dim)
             return@Column
         }
         if (confirmDelete) {
-            DeleteConfirm(
-                onDelete = {
+            Confirm(
+                question = "Delete this note? It goes from this phone and from your PC.",
+                yes = "Delete",
+                onYes = {
                     gone = true
-                    player.stop()
                     Notes.delete(context, id)
                     SyncWorker.enqueue(context)
                     onDone()
                 },
-                onKeep = { confirmDelete = false },
+                onNo = { confirmDelete = false },
             )
         }
         Text(fullTime(context, note.createdAt), color = NotesColors.dim, fontSize = 13.sp)
         val file = Notes.audioFile(context, id)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Button(
-                onClick = {
-                    if (playing) {
-                        player.stop()
-                        playing = false
-                    } else {
-                        playing = player.play(file) { playing = false }
-                    }
-                },
-                enabled = file.exists(),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.height(52.dp),
-            ) { Text(if (playing) "Stop" else "Play", fontSize = 17.sp) }
-            Spacer(Modifier.width(14.dp))
-            Text(NoteLogic.duration(note.durationMs), color = NotesColors.ink, fontSize = 20.sp)
-        }
+        PlayControls(file, note.durationMs)
         if (!file.exists()) Text("The recording is not on this phone. Settings > Restore brings it back.", color = NotesColors.warn, fontSize = 13.sp)
         OutlinedTextField(
             value = caption,
             onValueChange = { caption = it.take(NoteLogic.MAX_TEXT) },
             label = { Text("Caption") },
+            maxLines = 8,
             modifier = Modifier.fillMaxWidth().heightIn(min = 90.dp),
         )
     }
@@ -518,18 +673,35 @@ private fun VoiceScreen(id: String, onDone: () -> Unit) {
 // ---------------------------------------------------------------------- settings
 
 @Composable
-private fun SettingsScreen(canCancel: Boolean, onDone: () -> Unit) {
+private fun SettingsScreen(onDone: () -> Unit) {
     val context = LocalContext.current
-    val saved = remember { Config.load(context) }
-    var url by remember { mutableStateOf(saved?.url ?: "") }
-    var token by remember { mutableStateOf(saved?.token ?: "") }
+    val stored = remember { Config.stored(context) }
+    var url by rememberSaveable { mutableStateOf(stored?.url ?: "") }
+    var token by rememberSaveable { mutableStateOf(stored?.token ?: "") }
     var message by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
+    var checking by remember { mutableStateOf(false) }
+    val restoring by Restore.running.collectAsState()
+    val restoreStatus by Restore.status.collectAsState()
     val scope = rememberCoroutineScope()
 
-    BackHandler(enabled = canCancel) { onDone() }
+    // Notes work without settings, so this screen can always be left.
+    BackHandler { onDone() }
 
-    Column(Modifier.page(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    /** Saves what is typed; null (with the reason shown) when it cannot be used. */
+    fun saveTyped(): NotesConfig? {
+        val problem = Config.problemWith(url, token)
+        if (problem != null) {
+            message = problem
+            return null
+        }
+        Config.save(context, url, token)
+        Notes.clearErrors(context)
+        SyncWorker.enqueue(context)
+        return Config.load(context)
+    }
+
+    Column(Modifier.page().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        TextButton(onClick = onDone) { Text("Back", color = NotesColors.dim, fontSize = 16.sp, maxLines = 1) }
         Text("Notes settings", color = NotesColors.ink, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
         Text(
             "Notes are kept on this phone and copied to your own notes service, where Calm Inbox on the PC shows them. " +
@@ -537,11 +709,15 @@ private fun SettingsScreen(canCancel: Boolean, onDone: () -> Unit) {
             color = NotesColors.dim,
             fontSize = 14.sp,
         )
+        if (Config.load(context) == null) {
+            Text("Until then, notes stay on this phone. Nothing is lost.", color = NotesColors.dim, fontSize = 14.sp)
+        }
         OutlinedTextField(
             value = url,
             onValueChange = { url = it.trim() },
             label = { Text("Notes address") },
             singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false, imeAction = ImeAction.Next),
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
@@ -550,6 +726,8 @@ private fun SettingsScreen(canCancel: Boolean, onDone: () -> Unit) {
             label = { Text("Phone token") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { if (saveTyped() != null) onDone() }),
             modifier = Modifier.fillMaxWidth(),
         )
         if (message.isNotEmpty()) Text(message, color = NotesColors.warn, fontSize = 14.sp)
@@ -561,53 +739,62 @@ private fun SettingsScreen(canCancel: Boolean, onDone: () -> Unit) {
                         message = problem
                         return@OutlinedButton
                     }
-                    busy = true
+                    checking = true
                     message = "Checking..."
                     scope.launch {
                         val result = withContext(Dispatchers.IO) { NotesClient(NotesConfig(Config.normalize(url), token)).check() }
-                        busy = false
+                        checking = false
                         message = result ?: "The notes service answered. Syncing will confirm the token."
                     }
                 },
-                enabled = !busy,
+                enabled = !checking,
                 modifier = Modifier.weight(1f),
-            ) { Text("Check") }
+            ) { Text("Check", maxLines = 1) }
             Button(
-                onClick = {
-                    val problem = Config.problemWith(url, token)
-                    if (problem != null) {
-                        message = problem
-                    } else {
-                        Config.save(context, url, token)
-                        Notes.clearErrors(context)
-                        SyncWorker.enqueue(context)
-                        onDone()
-                    }
-                },
+                onClick = { if (saveTyped() != null) onDone() },
                 modifier = Modifier.weight(1f),
-            ) { Text("Save") }
+            ) { Text("Save", maxLines = 1) }
         }
-        if (saved != null) {
-            HorizontalDivider(color = NotesColors.line)
-            Text(
-                "A new or reset phone: bring your notes back from the notes service. Notes already here are kept.",
-                color = NotesColors.dim,
-                fontSize = 14.sp,
-            )
-            OutlinedButton(
-                onClick = {
-                    busy = true
-                    message = "Restoring..."
-                    scope.launch {
-                        message = withContext(Dispatchers.IO) { restore(context, saved) }
-                        busy = false
-                    }
-                },
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("Restore notes") }
+        HorizontalDivider(color = NotesColors.line)
+        Text(
+            "A new or reset phone: enter the address and token, then bring your notes back from the notes service. " +
+                "Notes already here are kept.",
+            color = NotesColors.dim,
+            fontSize = 14.sp,
+        )
+        OutlinedButton(
+            onClick = {
+                val config = saveTyped() ?: return@OutlinedButton
+                message = ""
+                Restore.start(context, config)
+            },
+            enabled = !restoring,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text(if (restoring) "Restoring..." else "Restore notes", maxLines = 1) }
+        if (restoreStatus.isNotEmpty()) Text(restoreStatus, color = NotesColors.warn, fontSize = 14.sp)
+    }
+}
+
+/**
+ * Restore runs apart from the screen: leaving Settings neither stops it nor lets a second one
+ * start, and coming back shows how it went.
+ */
+private object Restore {
+    val running = MutableStateFlow(false)
+    val status = MutableStateFlow("")
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    fun start(context: Context, config: NotesConfig) {
+        if (!running.compareAndSet(false, true)) return
+        status.value = "Restoring..."
+        val app = context.applicationContext
+        scope.launch {
+            try {
+                status.value = restore(app, config)
+            } finally {
+                running.value = false
+            }
         }
-        if (canCancel) TextButton(onClick = onDone) { Text("Back", color = NotesColors.dim) }
     }
 }
 
@@ -638,6 +825,8 @@ private fun restore(context: Context, config: NotesConfig): String {
         }
     } catch (e: IOException) {
         "Could not reach the notes service. Try again with signal."
+    } catch (e: Exception) {
+        "The notes service sent something unexpected. Check the address and token."
     }
 }
 

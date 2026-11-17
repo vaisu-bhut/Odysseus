@@ -13,9 +13,10 @@ class Recorder(private val context: Context) {
     private var recorder: MediaRecorder? = null
     private var startedAt = 0L
     private var target: File? = null
+    private var limitReached = false
 
     val recording: Boolean get() = recorder != null
-    val elapsedMs: Long get() = if (recorder != null) SystemClock.elapsedRealtime() - startedAt else 0
+    val elapsedMs: Long get() = if (recorder != null) minOf(SystemClock.elapsedRealtime() - startedAt, MAX_MS) else 0
 
     /** False when the microphone could not be used (no permission, or another app holds it). */
     fun start(file: File, onLimit: () -> Unit): Boolean {
@@ -31,13 +32,17 @@ class Recorder(private val context: Context) {
             r.setAudioEncodingBitRate(64_000)
             r.setMaxDuration(MAX_MS.toInt())
             r.setOnInfoListener { _, what, _ ->
-                if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) onLimit()
+                if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) {
+                    limitReached = true
+                    onLimit()
+                }
             }
             r.setOutputFile(file.absolutePath)
             r.prepare()
             r.start()
             recorder = r
             target = file
+            limitReached = false
             startedAt = SystemClock.elapsedRealtime()
             true
         } catch (e: Exception) {
@@ -56,9 +61,15 @@ class Recorder(private val context: Context) {
             r.stop()
             length
         } catch (e: RuntimeException) {
-            // Stopped straight after starting: Android keeps no audio. Nothing to save.
-            target?.delete()
-            null
+            val file = target
+            if (limitReached && file != null && file.length() > 0) {
+                // Android had already stopped and finished the file at the 10-minute limit: keep it.
+                length
+            } else {
+                // Stopped straight after starting: Android keeps no audio. Nothing to save.
+                file?.delete()
+                null
+            }
         } finally {
             r.release()
         }

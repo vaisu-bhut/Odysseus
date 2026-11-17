@@ -37,6 +37,17 @@ class Player {
         }
     }
 
+    /** Holds the place; [resume] carries on from it. */
+    fun pause() {
+        runCatching { player?.takeIf { it.isPlaying }?.pause() }
+    }
+
+    /** False when there is nothing paused to carry on with. */
+    fun resume(): Boolean {
+        val p = player ?: return false
+        return runCatching { p.start() }.isSuccess
+    }
+
     fun stop() {
         val p = player ?: return
         player = null
