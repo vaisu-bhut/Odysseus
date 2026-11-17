@@ -26,5 +26,8 @@ Later apps (for example Notes) get their own folder next to `notifications\` and
 
 How they fit together: [notifications/README.md](notifications/README.md).
 
-Gmail and Slack are built. Still planned: Teams, Telegram and WhatsApp. See
-[docs/messages-from-everywhere.md](docs/messages-from-everywhere.md).
+Gmail (one or several accounts) and Slack are built. Still planned: Teams, Telegram and WhatsApp.
+See [docs/messages-from-everywhere.md](docs/messages-from-everywhere.md).
+
+Before locking the real phone, read [docs/s23-fe-risks-and-security.md](docs/s23-fe-risks-and-security.md):
+what can break, how to undo it, and every way into the phone.

@@ -5,8 +5,10 @@ as one short line each, you can reply from the phone, and everything else waits 
 It reuses the inbox in `notifications\server`, in the other direction.
 
 Status (16 Nov 2026): **Gmail and Slack are built** in [`messages\`](../messages/README.md), with
-the filter, the phone inbox, the 12:00 / 18:00 digest and replies. Tested end to end on the
-Android 16 emulator with stand-in Slack and Gmail; not yet run against real accounts or AWS.
+the filter, the phone inbox, the 12:00 / 18:00 digest and replies. Gmail takes several accounts;
+Slack follows threads the way Slack does and sends `@here` to the digest; nothing is lost while
+the inbox is down. Tested end to end on the Android 16 emulator with stand-in Slack and Gmail; not
+yet run against real accounts or AWS.
 One change from this plan: Gmail is checked every 2 minutes instead of using Google's push
 (Pub/Sub), which removes the Google Cloud Pub/Sub setup and the weekly watch renewal.
 Still to build: Teams, then the always-on box for Telegram and WhatsApp.
