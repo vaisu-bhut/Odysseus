@@ -119,35 +119,60 @@ class _Client:
             t.items[(item["pk"], item["sk"])] = item
 
 
+def _holds(condition, names, values, current) -> bool:
+    """The condition expressions DynamoStore uses, checked the way DynamoDB checks them."""
+    if condition == "attribute_not_exists(sk)":
+        return current is None
+    assert names == {"#s": "status", "#a": "attempts"}, names
+    current = current or {}
+    same_status = current.get("status") == values[":s"]
+    same_attempts = "attempts" in current and Decimal(current["attempts"]) == Decimal(values[":a"])
+    if condition == "#s = :s AND #a = :a":
+        return same_status and same_attempts
+    assert condition == "#s = :s AND (attribute_not_exists(#a) OR #a = :a)", condition
+    return same_status and ("attempts" not in current or same_attempts)
+
+
 class FakeTable:
-    """pk/sk table. Set fail_next_transaction to make the next transaction fail as throttled."""
+    """pk/sk table. Set fail_next_transaction to make the next transaction fail as throttled.
+
+    Like the real table for a moment after a delete, a read that is not strongly consistent still
+    finds the deleted record."""
 
     def __init__(self, name="test-inbox"):
         self.name = name
         self.items: dict[tuple[str, str], dict] = {}
+        self.lagging: dict[tuple[str, str], dict] = {}  # deleted, but not yet for every read
         self.meta = types.SimpleNamespace(client=_Client(self))
         self.transactions = 0
         self.fail_next_transaction = False
 
-    def put_item(self, Item, ConditionExpression=None):
+    def _visible(self, consistent):
+        return self.items if consistent else {**self.lagging, **self.items}
+
+    def put_item(self, Item, ConditionExpression=None, ExpressionAttributeNames=None, ExpressionAttributeValues=None):
         key = (Item["pk"], Item["sk"])
-        if ConditionExpression == "attribute_not_exists(sk)" and key in self.items:
+        if ConditionExpression and not _holds(ConditionExpression, ExpressionAttributeNames,
+                                              ExpressionAttributeValues, self.items.get(key)):
             raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "PutItem")
         self.items[key] = dict(Item)
         return {}
 
     def get_item(self, Key, ConsistentRead=False):
-        found = self.items.get((Key["pk"], Key["sk"]))
+        found = self._visible(ConsistentRead).get((Key["pk"], Key["sk"]))
         return {"Item": dict(found)} if found else {}
 
     def delete_item(self, Key):
-        self.items.pop((Key["pk"], Key["sk"]), None)
+        gone = self.items.pop((Key["pk"], Key["sk"]), None)
+        if gone is not None:
+            self.lagging[(Key["pk"], Key["sk"])] = gone
         return {}
 
-    def query(self, KeyConditionExpression, Limit, ScanIndexForward=True):
+    def query(self, KeyConditionExpression, Limit, ScanIndexForward=True, ConsistentRead=False):
         pk = next(v for a, op, v in KeyConditionExpression.parts if a == "pk")
         after = next((v for a, op, v in KeyConditionExpression.parts if a == "sk" and op == "gt"), None)
-        rows = sorted((sk, it) for (p, sk), it in self.items.items() if p == pk and (after is None or sk > after))
+        rows = sorted((sk, it) for (p, sk), it in self._visible(ConsistentRead).items()
+                      if p == pk and (after is None or sk > after))
         page = [dict(it) for _, it in rows[:Limit]]
         out = {"Items": page}
         if len(rows) > Limit:

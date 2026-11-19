@@ -1,7 +1,9 @@
-# The inbox in AWS: one Lambda function with a public URL, one DynamoDB table.
-# Everything here fits AWS's always-free allowances at personal volume:
+# The inbox in AWS: one Lambda function with a public URL, one DynamoDB table, a $1 budget and a
+# request-flood alarm that email you. Everything here fits AWS's always-free allowances at
+# personal volume:
 #   Lambda (1M requests a month), DynamoDB (25 GB, 25 provisioned read/write units),
-#   function URLs (no charge of their own), CloudWatch logs (kept 7 days).
+#   function URLs (no charge of their own), CloudWatch logs (kept 7 days), CloudWatch alarms
+#   (10), SNS email (1,000 a month), budgets (no charge).
 
 terraform {
   required_version = ">= 1.6"
@@ -153,16 +155,38 @@ resource "aws_lambda_permission" "invoke_via_url" {
   invoked_via_function_url = true
 }
 
-# ------------------------------------------------------------------ cost alarm
+# ------------------------------------------------------------------ cost and flood alarms
 
-# Optional: an email if the month's AWS bill goes over $1 (forecast or actual).
+# An email when the month's real spending passes $0.50 and then $1, and when AWS forecasts it
+# will pass $1. Forecasts only start once AWS has about 5 weeks of billing history, so the two
+# actual-spend emails are the ones that work from the first day. Credits are left out: a new
+# account's credits would otherwise turn real usage into a $0 bill and no email.
 resource "aws_budgets_budget" "monthly" {
-  count        = var.alert_email == "" ? 0 : 1
   name         = "${var.name}-monthly"
   budget_type  = "COST"
   limit_amount = "1"
   limit_unit   = "USD"
   time_unit    = "MONTHLY"
+
+  cost_types {
+    include_credit = false
+  }
+
+  notification {
+    comparison_operator        = "GREATER_THAN"
+    threshold                  = 50
+    threshold_type             = "PERCENTAGE"
+    notification_type          = "ACTUAL"
+    subscriber_email_addresses = [var.alert_email]
+  }
+
+  notification {
+    comparison_operator        = "GREATER_THAN"
+    threshold                  = 100
+    threshold_type             = "PERCENTAGE"
+    notification_type          = "ACTUAL"
+    subscriber_email_addresses = [var.alert_email]
+  }
 
   notification {
     comparison_operator        = "GREATER_THAN"
@@ -171,4 +195,41 @@ resource "aws_budgets_budget" "monthly" {
     notification_type          = "FORECASTED"
     subscriber_email_addresses = [var.alert_email]
   }
+}
+
+# Alarm emails go through this topic. After the first apply AWS sends a "Subscription
+# Confirmation" email: click its link once, or alarm emails never arrive. (Not encrypted with
+# the AWS managed key on purpose: CloudWatch alarms cannot publish to a topic that uses it.)
+resource "aws_sns_topic" "alerts" {
+  name = "${var.name}-alerts"
+}
+
+resource "aws_sns_topic_subscription" "alerts_email" {
+  topic_arn = aws_sns_topic.alerts.arn
+  protocol  = "email"
+  endpoint  = var.alert_email
+}
+
+# A flood of requests to the public URL: a bot, or a client stuck in a loop. Normal use is about
+# 160 requests an hour around the clock: the PC every 30 seconds (120), the phone every 15
+# minutes (4 checks of 2 requests), the messages service every 2 minutes (30), plus one for each
+# note, message and reply. 1,000 in an hour is over six times that, so a backlog of a few hundred
+# messages stays under it, while a flood is flagged within the hour. Even 1,000 an hour all month
+# (720,000) plus normal use would still fit in the free million requests.
+#
+# No reserved concurrency to cap the function: a new account may run only 10 functions at once
+# in total, and AWS always keeps 10 of those unreserved, so any reservation is refused.
+resource "aws_cloudwatch_metric_alarm" "flood" {
+  alarm_name          = "${var.name}-request-flood"
+  alarm_description   = "Over 1,000 requests in an hour to the inbox's public URL. Normal use is about 160."
+  namespace           = "AWS/Lambda"
+  metric_name         = "Invocations"
+  dimensions          = { FunctionName = aws_lambda_function.api.function_name }
+  statistic           = "Sum"
+  period              = 3600
+  evaluation_periods  = 1
+  threshold           = 1000
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching" # an hour without requests is fine
+  alarm_actions       = [aws_sns_topic.alerts.arn]
 }

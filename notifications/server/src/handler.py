@@ -291,23 +291,31 @@ class App:
         body, problem = _json_body(event)
         if problem:
             return problem
-        reply = self.store.get(key, REPLIES)
-        if not reply:
-            return _error(404, "Unknown reply.")
-        if reply.get("status") != "pending":
-            return _response(200, {"reply": _public_reply(reply)})  # already settled; reporting twice is harmless
         error = str(body.get("error") or "")[:300]
-        if body.get("ok") is True:
-            reply.update(status="sent", error="", doneAt=self._now_ms())
-        elif body.get("retry") is True and reply.get("attempts", 0) + 1 < MAX_REPLY_ATTEMPTS:
-            reply.update(attempts=reply.get("attempts", 0) + 1, error=error)
-        else:
-            reply.update(status="failed", error=error or "Could not be sent.", doneAt=self._now_ms(),
-                         attempts=reply.get("attempts", 0) + 1)
-        self.store.save(reply, REPLIES)
-        if reply["status"] != "pending":
-            self.store.delete(key, OUTBOX)
-        return _response(200, {"reply": _public_reply(reply)})
+        # Written only if the reply is still as it was read: two overlapping checks can report on
+        # the same reply. A report that lost the race is applied again to the fresh copy, so a
+        # late "try again" can never turn a sent reply back into a waiting one, and "sent" always
+        # lands even when a "try again" got in first.
+        for _ in range(3):
+            reply = self.store.get(key, REPLIES)
+            if not reply:
+                return _error(404, "Unknown reply.")
+            if reply.get("status") != "pending":
+                return _response(200, {"reply": _public_reply(reply)})  # already settled; reporting twice is harmless
+            attempts = reply.get("attempts", 0)
+            if body.get("ok") is True:
+                reply.update(status="sent", error="", doneAt=self._now_ms())
+            elif body.get("retry") is True and attempts + 1 < MAX_REPLY_ATTEMPTS:
+                reply.update(attempts=attempts + 1, error=error)
+            else:
+                reply.update(status="failed", error=error or "Could not be sent.", doneAt=self._now_ms(),
+                             attempts=attempts + 1)
+            if self.store.save_if_unchanged(reply, REPLIES, "pending", attempts):
+                if reply["status"] != "pending":
+                    self.store.delete(key, OUTBOX)
+                return _response(200, {"reply": _public_reply(reply)})
+        current = self.store.get(key, REPLIES)
+        return _response(200, {"reply": _public_reply(current)}) if current else _error(404, "Unknown reply.")
 
     # ------------------------------------------------------------------ shared
 

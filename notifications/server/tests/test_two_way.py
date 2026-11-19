@@ -102,6 +102,16 @@ class TwoWayTests(unittest.TestCase):
             status, _ = self.call("POST", "/deliver", SERVICE, body)
             self.assertEqual(status, 400, change)
 
+    def test_same_id_in_another_box_is_not_mistaken_for_it(self):
+        # A note to the PC, a Slack message and a reply that happen to share an id are three records.
+        self.assertEqual(self.call("POST", "/messages", PHONE, {"id": "shared-000001", "text": "note to PC", "createdAt": 1})[0], 201)
+        status, body = self.deliver(msg_id="shared-000001")
+        self.assertEqual(status, 201)
+        self.assertEqual([m["text"] for m in self.call("GET", "/incoming", PHONE)[1]["messages"]], ["Can you look at the deck?"])
+        reply = {"id": "shared-000001", "messageKey": body["message"]["key"], "text": "On it"}
+        self.assertEqual(self.call("POST", "/replies", PHONE, reply)[0], 201)
+        self.assertEqual([r["text"] for r in self.call("GET", "/replies/pending", SERVICE)[1]["replies"]], ["On it"])
+
     def test_phone_and_pc_inboxes_stay_separate(self):
         self.deliver()
         self.call("POST", "/messages", PHONE, {"id": "note-0000001", "text": "note to PC", "createdAt": 1})
@@ -169,6 +179,46 @@ class TwoWayTests(unittest.TestCase):
         _, body = self.call("POST", f"/replies/{rkey}/result", SERVICE, {"ok": True})
         self.assertEqual(body["reply"]["status"], "failed")
 
+    def test_a_late_retry_report_cannot_undo_a_sent_reply(self):
+        key = self.deliver()[1]["message"]["key"]
+        self.call("POST", "/replies", PHONE, {"id": "reply-000001", "messageKey": key, "text": "On it"})
+        rkey = self.call("GET", "/replies/pending", SERVICE)[1]["replies"][0]["key"]
+        store = self.app.store
+
+        def read_then_the_other_report_lands(k, box):
+            found = FileStore.get(store, k, box)
+            if box == "replies":
+                del store.get  # only this once
+                # Two checks overlapped: the other one's "sent" lands between this read and its write.
+                self.call("POST", f"/replies/{rkey}/result", SERVICE, {"ok": True})
+            return found
+
+        store.get = read_then_the_other_report_lands
+        status, body = self.call("POST", f"/replies/{rkey}/result", SERVICE, {"ok": False, "retry": True, "error": "Slack is busy"})
+        self.assertEqual((status, body["reply"]["status"]), (200, "sent"))  # what is stored, not the lost write
+        self.assertEqual(self.call("GET", "/replies", PHONE)[1]["replies"][0]["status"], "sent")
+        self.assertEqual(self.call("GET", "/replies/pending", SERVICE)[1]["replies"], [])
+
+    def test_a_sent_report_lands_even_when_a_retry_report_got_in_first(self):
+        key = self.deliver()[1]["message"]["key"]
+        self.call("POST", "/replies", PHONE, {"id": "reply-000001", "messageKey": key, "text": "On it"})
+        rkey = self.call("GET", "/replies/pending", SERVICE)[1]["replies"][0]["key"]
+        store = self.app.store
+
+        def read_then_the_other_report_lands(k, box):
+            found = FileStore.get(store, k, box)
+            if box == "replies":
+                del store.get  # only this once
+                # Two checks overlapped: the other one's "try again" lands between this read and its write.
+                self.call("POST", f"/replies/{rkey}/result", SERVICE, {"ok": False, "retry": True, "error": "Slack is busy"})
+            return found
+
+        store.get = read_then_the_other_report_lands
+        status, body = self.call("POST", f"/replies/{rkey}/result", SERVICE, {"ok": True})
+        self.assertEqual((status, body["reply"]["status"]), (200, "sent"))  # "sent" wins, never left waiting
+        self.assertEqual(self.call("GET", "/replies", PHONE)[1]["replies"][0]["status"], "sent")
+        self.assertEqual(self.call("GET", "/replies/pending", SERVICE)[1]["replies"], [])
+
     def test_reply_needs_a_live_answerable_message(self):
         no_ref = self.deliver(msg_id="gmail-00000001", ref=False)[1]["message"]["key"]
         self.assertEqual(self.call("POST", "/replies", PHONE, {"id": "reply-000001", "messageKey": no_ref, "text": "x"})[0], 400)
@@ -220,6 +270,29 @@ class TwoWayTests(unittest.TestCase):
         app = App(FileStore(path), TOKENS, clock=self.clock)
         listed = json.loads(app.handle(event("GET", "/messages", DESK))["body"])
         self.assertEqual([m["text"] for m in listed["messages"]], ["kept"])
+
+    def test_old_ids_still_count_but_only_for_their_own_box(self):
+        import tempfile
+
+        path = os.path.join(tempfile.mkdtemp(), "inbox.json")
+        slack = {"key": "1800000000000_slack-Ev000001", "id": "slack-Ev000001", "platform": "slack", "chat": "Direct message",
+                 "sender": "Priya", "text": "Lunch?", "sentAt": 1, "receivedAt": 1, "priority": "now",
+                 "expiresAt": 9_999_999_999}
+        with open(path, "w", encoding="utf-8") as f:
+            # ids from before they were kept per box; the second one's note was dismissed.
+            json.dump({"boxes": {"phone": [slack]},
+                       "ids": {"slack-Ev000001": slack["key"], "note-gone-0001": "1799999999000_note-gone-0001"}}, f)
+        app = App(FileStore(path), TOKENS, clock=self.clock)
+
+        def status(method, path_, token, body):
+            return app.handle(event(method, path_, token, body))["statusCode"]
+
+        self.assertEqual(status("POST", "/deliver", SERVICE, slack_message()), 200)  # still seen in its own box
+        self.assertEqual(status("POST", "/messages", PHONE, {"id": "slack-Ev000001", "text": "note", "createdAt": 1}), 201)
+        self.assertEqual(status("POST", "/messages", PHONE, {"id": "note-gone-0001", "text": "late retry", "createdAt": 1}), 200)
+        self.assertEqual(status("POST", "/deliver", SERVICE, slack_message(msg_id="note-gone-0001")), 201)
+        with open(path, encoding="utf-8") as f:
+            self.assertIn("phone#slack-Ev000001", json.load(f)["ids"])
 
 
 if __name__ == "__main__":

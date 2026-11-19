@@ -29,7 +29,11 @@ variable "cors_origins" {
 }
 
 variable "alert_email" {
-  description = "Email for the $1/month budget alert. Leave empty for no alert."
+  description = "Required. Your email, for the budget emails (real spending over $0.50 and $1 in a month, and a forecast over $1) and the request-flood alarm. Set it in terraform.tfvars: alert_email = \"you@example.com\". After the first apply, confirm the subscription email AWS sends."
   type        = string
-  default     = ""
+
+  validation {
+    condition     = can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.alert_email))
+    error_message = "alert_email must be an email address, for example you@example.com."
+  }
 }

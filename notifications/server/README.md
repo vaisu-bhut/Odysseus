@@ -32,6 +32,13 @@ id" marker are written in one transaction, so a failure half-way never leaves an
 stored. Replies waiting to be sent have their own small list, so they are found at once however
 many old replies there are.
 
+- "Seen this id" is kept per kind of record (PC notes, phone messages, replies): a Slack message
+  that happens to share an id with a note is still stored.
+- A reply's result is saved only if the reply has not changed since it was read: when two checks
+  report on the same reply at once, the later one gets the stored result back, so a late "try
+  again" can never undo "sent".
+- Lists are read strongly consistent, so a dismissed note never shows up again on the PC.
+
 Limits: text up to 2,000 characters (any language, emoji included), body up to 16 KB, `ref` up
 to 2 KB. Everything is kept 30 days.
 
@@ -41,17 +48,18 @@ to 2 KB. Everything is kept 30 days.
 python -m unittest discover -s tests -v
 ```
 
-36 tests:
+44 tests:
 - **Notes:** tokens and scopes, sending, retries, cursors and paging, offline-queued notes, expiry,
   dismissing, bad input, no internal details in error replies.
 - **Two-way:**
-  - delivery and duplicates; the reply reference staying on the server; separate phone and PC
-    inboxes; each token limited to its job;
-  - the full reply round trip; retries then giving up; permanent failures; replies to messages that
-    cannot be answered or have expired;
-  - a waiting reply behind 1,050 old ones; old data files still loading.
+  - delivery and duplicates; the same id in another kind of record; the reply reference staying
+    on the server; separate phone and PC inboxes; each token limited to its job;
+  - the full reply round trip; retries then giving up; permanent failures; a late "try again"
+    that cannot undo "sent"; replies to messages that cannot be answered or have expired;
+  - a waiting reply behind 1,050 old ones; old data files and old "seen" ids still loading.
 - **The AWS storage code**, against an in-memory stand-in for DynamoDB (no AWS needed): stored
-  once, nothing half-stored when a write fails, the reply round trip.
+  once per kind, old "seen" records, nothing half-stored when a write fails, results saved only
+  over what was read, a dismissed note not coming back, the reply round trip.
 
 Local server (same code, data in `.local/inbox.json`, test tokens in `.local/dev-tokens.json`):
 
@@ -82,8 +90,13 @@ terraform apply
 hashes to `terraform/tokens.auto.tfvars`. `terraform apply` prints `inbox_url`: give it, with
 the right token, to the phone, the PC and the messages service.
 
-To get an email if the AWS bill ever passes $1 in a month, add `alert_email = "you@example.com"`
-to a `terraform.tfvars` file before `apply`.
+Before `apply`, put `alert_email = "you@example.com"` (your own address) in
+`terraform/terraform.tfvars`; it is required. It gets:
+- the $1 budget emails: real spending over $0.50 and over $1 in a month (credits are not counted,
+  so they cannot hide it), and a forecast over $1 once AWS has about 5 weeks of billing history;
+- the request-flood alarm: more than 1,000 requests in an hour (normal use is about 160).
+
+After the first `apply`, AWS emails a subscription confirmation for the alarm: click it once.
 
 To change the tokens: run `new_tokens.py` again, `terraform apply`, and update every device.
 
