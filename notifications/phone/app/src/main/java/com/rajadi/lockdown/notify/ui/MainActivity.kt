@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.provider.Settings
 import android.text.format.DateFormat
 import android.text.format.DateUtils
 import androidx.activity.ComponentActivity
@@ -46,6 +47,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -73,6 +75,7 @@ import com.rajadi.lockdown.notify.data.OutMessage
 import com.rajadi.lockdown.notify.data.Outbox
 import com.rajadi.lockdown.notify.data.Status
 import com.rajadi.lockdown.notify.net.InboxClient
+import com.rajadi.lockdown.notify.work.DigestWorker
 import com.rajadi.lockdown.notify.work.FetchWorker
 import com.rajadi.lockdown.notify.work.SendWorker
 import kotlinx.coroutines.Dispatchers
@@ -82,6 +85,9 @@ import java.util.Date
 
 class MainActivity : ComponentActivity() {
     private var openKey by mutableStateOf<String?>(null)
+
+    /** Goes up each time the app comes to the front, so the screen can react to being opened. */
+    private var starts by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -94,13 +100,20 @@ class MainActivity : ComponentActivity() {
         val fresh = savedInstanceState == null && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
         if (fresh) openKey = intent.getStringExtra(Notifier.EXTRA_OPEN)
         intent.removeExtra(Notifier.EXTRA_OPEN)
-        // Anything left from last time goes out as soon as there is signal.
-        if (Outbox.hasPending(this)) SendWorker.enqueue(this)
         if (Config.load(this) != null) {
             FetchWorker.schedule(this)
             FetchWorker.checkSoon(this)
+            DigestWorker.schedule(this)
         }
-        setContent { NotifyTheme { NotifyApp(openKey, onOpened = { openKey = null }) } }
+        setContent { NotifyTheme { NotifyApp(openKey, starts, onOpened = { openKey = null }) } }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        starts++
+        // Anything left over goes out as soon as there is signal, even if it was sitting out a long
+        // retry delay. Throttled inside, so coming back to the app often costs nothing.
+        SendWorker.nudge(this)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -119,39 +132,49 @@ private enum class Tab { INBOX, TO_PC }
  * the phone. Every screen scrolls, so nothing is out of reach with a large font or the keyboard open.
  */
 @Composable
-private fun NotifyApp(openKey: String?, onOpened: () -> Unit) {
+private fun NotifyApp(openKey: String?, starts: Int, onOpened: () -> Unit) {
     val context = LocalContext.current
     val drafts = rememberSaveableStateHolder()
-    var configured by remember { mutableStateOf(Config.load(context) != null) }
+    // Follows the settings, so a setup sent over USB while the app is open shows at once.
+    val config by Config.observe(context).collectAsState()
+    val configured = config != null
     var editing by rememberSaveable { mutableStateOf(false) }
     var tab by rememberSaveable { mutableStateOf(Tab.INBOX) }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var pcDraft by rememberSaveable { mutableStateOf("") }
+    var answers by remember { mutableIntStateOf(0) }
 
-    // A tapped notification opens that message.
+    // A tapped notification opens that message; the summary and the digest open the Inbox list.
     LaunchedEffect(openKey) {
         if (openKey != null) {
             editing = false
             tab = Tab.INBOX
-            selected = openKey
+            selected = openKey.ifEmpty { null }
             onOpened()
         }
     }
     // On a normal phone, ask once to show notifications (Keeper grants this itself).
-    val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { answers++ }
     LaunchedEffect(Unit) {
         if (context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
+    // Looked at again each time the app comes back, for example from Android's settings.
+    val notificationsOn = remember(starts, answers) { Notifier.allowed(context) }
+
+    // The Inbox list on screen: what the notifications were saying is in front of you now, so they go.
+    // Not while a tapped notification is still opening its message: the list is not what you see.
+    val inboxShown = openKey == null && !editing && selected == null && tab == Tab.INBOX
+    LaunchedEffect(inboxShown, starts) {
+        if (inboxShown) {
+            Incoming.clearShade(context)
+            Notifier.refresh(context)
+        }
+    }
 
     when {
-        editing -> SettingsScreen(
-            onDone = {
-                configured = Config.load(context) != null
-                editing = false
-            },
-        )
+        editing -> SettingsScreen(onDone = { editing = false })
         selected != null -> {
             val key = selected!!
             // Each message keeps its own half-written reply.
@@ -160,6 +183,7 @@ private fun NotifyApp(openKey: String?, onOpened: () -> Unit) {
         else -> MainScreen(
             tab = tab,
             configured = configured,
+            notificationsOn = notificationsOn,
             pcDraft = pcDraft,
             onPcDraft = { pcDraft = it },
             onTab = { tab = it },
@@ -174,6 +198,7 @@ private fun NotifyApp(openKey: String?, onOpened: () -> Unit) {
 private fun MainScreen(
     tab: Tab,
     configured: Boolean,
+    notificationsOn: Boolean,
     pcDraft: String,
     onPcDraft: (String) -> Unit,
     onTab: (Tab) -> Unit,
@@ -184,11 +209,16 @@ private fun MainScreen(
     val incoming by Incoming.items.collectAsState()
     val outbox by Outbox.items.collectAsState()
     val last by CheckStatus.last.collectAsState()
+    val notesProblem by Outbox.problem.collectAsState()
+    val inboxProblem by Incoming.problem.collectAsState()
     val unseen = incoming.count { !it.seen }
     val notes = outbox.filter { it.kind == Kind.NOTE }.asReversed()
 
     LazyColumn(Modifier.page()) {
         item(key = "tabs") { TabsRow(tab, unseen, onTab, onSettings) }
+        // Trouble with the phone's own copy is said out loud, never hidden behind an empty list.
+        notesProblem?.let { problem -> item(key = "notes-problem") { Problem(problem, onDismiss = Outbox::dismissProblem) } }
+        inboxProblem?.let { problem -> item(key = "inbox-problem") { Problem(problem, onDismiss = Incoming::dismissProblem) } }
         if (!configured) {
             item(key = "setup") {
                 Row(Modifier.padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -211,6 +241,17 @@ private fun MainScreen(
                                 color = NotifyColors.warn, fontSize = 13.sp, modifier = Modifier.weight(1f),
                             )
                             TextButton(onClick = { FetchWorker.checkSoon(context) }) { Text("Check now", maxLines = 1) }
+                        }
+                    }
+                }
+                if (configured && !notificationsOn) {
+                    item(key = "notifications-off") {
+                        Row(Modifier.padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Notifications are off: new messages show only here, and there is no digest.",
+                                color = NotifyColors.warn, fontSize = 13.sp, modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = { openNotificationSettings(context) }) { Text("Turn on", maxLines = 1) }
                         }
                     }
                 }
@@ -247,6 +288,23 @@ private fun MainScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun Problem(text: String, onDismiss: () -> Unit) {
+    Row(Modifier.padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(text, color = NotifyColors.fail, fontSize = 13.sp, modifier = Modifier.weight(1f))
+        TextButton(onClick = onDismiss) { Text("OK", maxLines = 1) }
+    }
+}
+
+/** Android's notification settings for this app. On a phone locked by Keeper this may be blocked; then nothing happens. */
+private fun openNotificationSettings(context: Context) {
+    runCatching {
+        context.startActivity(
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName),
+        )
     }
 }
 
@@ -312,7 +370,11 @@ private fun MessageScreen(key: String, onBack: () -> Unit) {
     val message = items.firstOrNull { it.key == key }
     var text by rememberSaveable { mutableStateOf("") }
     BackHandler { onBack() }
-    LaunchedEffect(key) { Incoming.markSeen(context, key) }
+    LaunchedEffect(key) {
+        Incoming.markSeen(context, key)
+        // Read: its notification goes, and the summary and digest count one fewer.
+        Notifier.refresh(context)
+    }
 
     Column(Modifier.page().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         TextButton(onClick = onBack) { Text("Back", color = NotifyColors.dim, maxLines = 1) }
@@ -368,6 +430,8 @@ private fun ReplyRow(reply: OutMessage, platform: String) {
         reply.status != Status.SENT -> (reply.error ?: "Waiting to send") to NotifyColors.warn
         reply.remoteStatus == "sent" -> "Sent on $where" to NotifyColors.accent
         reply.remoteStatus == "failed" -> ("$where did not take it: " + (reply.remoteError ?: "unknown error")) to NotifyColors.fail
+        // The inbox can no longer report on it (address changed, or past its 30 days).
+        reply.remoteStatus == Outbox.UNKNOWN_RESULT -> (reply.remoteError ?: "No result from $where.") to NotifyColors.dim
         else -> "On its way to $where" to NotifyColors.dim
     }
     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
@@ -465,11 +529,14 @@ private fun SettingsScreen(onDone: () -> Unit) {
             message = problem
             return
         }
+        // Same steps as a setup over USB (ConfigReceiver). The main screen follows through Config.observe.
         Config.save(context, url, token)
-        Outbox.requeueFailed(context)
         SendWorker.enqueue(context)
         FetchWorker.schedule(context)
         FetchWorker.checkSoon(context)
+        DigestWorker.schedule(context)
+        // A new address drops the old inbox's messages, and with them their notifications.
+        Notifier.refresh(context)
         onDone()
     }
 
