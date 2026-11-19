@@ -81,10 +81,12 @@ class AdminActivity : ComponentActivity() {
         // (onStop clears this before it is saved), so a reopened or restarted Admin asks again.
         unlocked = savedInstanceState?.getBoolean(KEY_UNLOCKED) == true
         report = KeeperState(this).lastReport()
+        // Opened from "Create the Admin PIN" before locking: back to the review screen once it is made.
+        val justCreatePin = intent.getBooleanExtra(EXTRA_CREATE_PIN, false)
         setContent {
             KeeperTheme {
                 if (!unlocked) {
-                    PinGate(onUnlocked = { unlocked = true })
+                    PinGate(onUnlocked = { if (justCreatePin) finish() else unlocked = true })
                 } else {
                     AdminScreen()
                 }
@@ -116,8 +118,11 @@ class AdminActivity : ComponentActivity() {
         outState.putBoolean(KEY_UNLOCKED, unlocked && isChangingConfigurations)
     }
 
-    private companion object {
-        const val KEY_UNLOCKED = "unlocked"
+    companion object {
+        private const val KEY_UNLOCKED = "unlocked"
+
+        /** Set by the review screen: Admin only creates the PIN, then closes. */
+        const val EXTRA_CREATE_PIN = "com.rajadi.lockdown.extra.CREATE_PIN"
     }
 
     @Composable
@@ -125,6 +130,10 @@ class AdminActivity : ComponentActivity() {
         val state = remember(stateVersion) { KeeperState(this) }
         val policy = remember { PolicyStore.get(this) }
         val owner = remember(stateVersion, removed) { Enforcer(this).isDeviceOwner() }
+        // An offline-first map app (CoMaps) downloads maps by itself, so it needs no Maps switch.
+        val mapsSwitch = remember(stateVersion) {
+            Enforcer(this).resolve(policy).firstOrNull { it.rule.role == "maps" }?.let { it.pkg != null && !it.online } ?: false
+        }
         var confirmRemove by rememberSaveable { mutableStateOf(false) }
 
         LazyColumn(Modifier.page(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -158,8 +167,10 @@ class AdminActivity : ComponentActivity() {
                         color = KeeperColors.dim,
                         fontSize = 13.sp,
                     )
-                    WindowToggle(state, policy, Window.INSTALLS, "Allow app installs", "For adding the Notifications and Notes apps.")
-                    WindowToggle(state, policy, Window.MAPS_ONLINE, "Let Maps go online", "So Maps can download or refresh offline areas.")
+                    WindowToggle(state, policy, Window.INSTALLS, "Allow app installs", "For adding or updating Notifications, Notes or Maps.")
+                    if (mapsSwitch) {
+                        WindowToggle(state, policy, Window.MAPS_ONLINE, "Let Maps go online", "So Maps can download or refresh offline areas.")
+                    }
                     WindowToggle(state, policy, Window.SETUP_PROMPTS, "Allow permission prompts", "For permissions Android will not let Keeper grant itself.")
                     if (!policy.debugMode) {
                         WindowToggle(state, policy, Window.USB_DEBUGGING, "Allow USB debugging", "Lets your PC update Keeper over USB.")

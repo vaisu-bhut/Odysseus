@@ -9,10 +9,10 @@ import org.json.JSONObject
  * by itself. [key] is also the name used in policy.json under maintenance.minutes.
  */
 enum class Window(val key: String, val defaultMinutes: Int) {
-    /** Lifts the install block, for adding the Notifications and Notes apps. */
+    /** Lifts the install block, for adding or updating Notifications, Notes or Maps. */
     INSTALLS("installs", 15),
 
-    /** Lets Google Maps reach the internet so it can download or refresh offline areas. */
+    /** Lets Google Maps reach the internet so it can download or refresh offline areas. (CoMaps is online anyway.) */
     MAPS_ONLINE("mapsOnline", 60),
 
     /** Lets apps show permission prompts, for permissions Android will not let Keeper grant itself. */
@@ -45,38 +45,65 @@ class KeeperState(context: Context) {
 
     // ------------------------------------------------------------- windows
 
+    // Each window keeps when it was opened next to when it ends, both in ms since 1970. A clock
+    // set back to before the opening time closes the window, so a big step back can only end it
+    // early; a smaller one can stretch it by no more than that step. A restart closes them all.
+    private fun until(window: Window): Long = prefs.getLong(KEY_WINDOW + window.key, 0L)
+    private fun openedAt(window: Window): Long = prefs.getLong(KEY_OPENED + window.key, 0L)
+    private fun isStored(window: Window): Boolean = until(window) > 0
+    private fun openAt(window: Window, time: Long): Boolean = time >= openedAt(window) && time < until(window)
+
     /** Until when the window is open, in ms since 1970; 0 when closed. */
     fun openUntil(window: Window, now: Long = System.currentTimeMillis()): Long =
-        prefs.getLong(KEY_WINDOW + window.key, 0L).takeIf { it > now } ?: 0L
+        if (openAt(window, now)) until(window) else 0L
 
     fun isOpen(window: Window, now: Long = System.currentTimeMillis()): Boolean = openUntil(window, now) > 0
 
     fun open(window: Window, minutes: Int, now: Long = System.currentTimeMillis()) {
-        prefs.edit().putLong(KEY_WINDOW + window.key, now + minutes * 60_000L).commit()
+        prefs.edit()
+            .putLong(KEY_OPENED + window.key, now)
+            .putLong(KEY_WINDOW + window.key, now + minutes * 60_000L)
+            .commit()
     }
 
     fun close(window: Window) {
-        prefs.edit().remove(KEY_WINDOW + window.key).commit()
+        prefs.edit().remove(KEY_WINDOW + window.key).remove(KEY_OPENED + window.key).commit()
     }
 
-    /**
-     * The earliest time a window closes, including one whose time is already up but whose
-     * closing pass has not run yet; 0 when there is none.
-     */
-    fun nextClosing(): Long =
-        Window.entries.map { prefs.getLong(KEY_WINDOW + it.key, 0L) }.filter { it > 0 }.minOrNull() ?: 0L
-
-    /** A window whose time is up but whose closing pass has not run yet. */
-    fun hasLapsedWindow(now: Long = System.currentTimeMillis()): Boolean =
-        Window.entries.any { prefs.getLong(KEY_WINDOW + it.key, 0L) in 1..now }
-
-    /**
-     * After a pass that started at [passStart]: forget the windows that were already closed when it
-     * started (that pass closed them). One that ran out during the pass stays, so it gets its own pass.
-     */
-    fun forgetLapsedWindows(passStart: Long) {
+    /** A restart ends every window: called before the boot pass. */
+    fun closeAllWindows() {
         val edit = prefs.edit()
-        Window.entries.forEach { if (prefs.getLong(KEY_WINDOW + it.key, 0L) in 1..passStart) edit.remove(KEY_WINDOW + it.key) }
+        Window.entries.forEach { edit.remove(KEY_WINDOW + it.key).remove(KEY_OPENED + it.key) }
+        edit.commit()
+    }
+
+    /** True while any window is open, or closed but not yet passed over by a closing pass. */
+    fun hasStoredWindow(): Boolean = Window.entries.any { isStored(it) }
+
+    /**
+     * When the next closing pass is due: the earliest end of an open window, or now for one that is
+     * already closed (its time is up, or the clock went back) but whose closing pass has not run yet;
+     * 0 when there is none.
+     */
+    fun nextClosing(now: Long = System.currentTimeMillis()): Long =
+        Window.entries.filter { isStored(it) }.minOfOrNull { if (openAt(it, now)) until(it) else now } ?: 0L
+
+    /** A window that is closed but whose closing pass has not run yet. */
+    fun hasLapsedWindow(now: Long = System.currentTimeMillis()): Boolean =
+        Window.entries.any { isStored(it) && !openAt(it, now) }
+
+    /**
+     * After a pass that started at [passStart]: forget the windows that were closed both when it
+     * started and now (that pass closed them). One that ran out or was opened during the pass stays,
+     * so it gets its own pass.
+     */
+    fun forgetLapsedWindows(passStart: Long, now: Long = System.currentTimeMillis()) {
+        val edit = prefs.edit()
+        Window.entries.forEach {
+            if (isStored(it) && !openAt(it, passStart) && !openAt(it, now)) {
+                edit.remove(KEY_WINDOW + it.key).remove(KEY_OPENED + it.key)
+            }
+        }
         edit.commit()
     }
 
@@ -124,6 +151,16 @@ class KeeperState(context: Context) {
             prefs.edit().putString(KEY_BT_BLOCKED, value).commit()
         }
 
+    /**
+     * Set when the safe list was taken during a call: Bluetooth is restarted once the call is over,
+     * so its audio is not cut off.
+     */
+    var bluetoothRestartPending: Boolean
+        get() = prefs.getBoolean(KEY_BT_RESTART, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_BT_RESTART, value).commit()
+        }
+
     // -------------------------------------------------------------- report
 
     val lastApplyAt: Long get() = prefs.getLong(KEY_LAST_APPLY, 0L)
@@ -147,10 +184,12 @@ class KeeperState(context: Context) {
     private companion object {
         const val KEY_LOCKED = "locked"
         const val KEY_WINDOW = "window_until_"
+        const val KEY_OPENED = "window_opened_"
         const val KEY_ALLOW_WIFI = "allow_wifi"
         const val KEY_SAFE_DEVICES = "bt_safe_devices"
         const val KEY_SAFE_PENDING = "bt_safe_pending"
         const val KEY_BT_BLOCKED = "bt_blocked"
+        const val KEY_BT_RESTART = "bt_restart_pending"
         const val KEY_LAST_APPLY = "last_apply"
         const val KEY_REASON = "last_reason"
         const val KEY_REPORT = "report"

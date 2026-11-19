@@ -58,10 +58,13 @@ Check 'Report has no FAIL lines' ($fails.Count -eq 0) (($fails | ForEach-Object 
 $report.lines | Where-Object { $_.status -eq 'WARN' } | ForEach-Object { Info ("Report warning: $($_.area): $($_.item)  $($_.detail)") }
 
 # Admin's maintenance windows that are open right now (each closes by itself), by the phone's clock.
+# Keeper treats a window as closed when the clock is before its opening time too.
 $open = @{}
 $nowMs = [long]((Sh 'date +%s').Trim()) * 1000
 foreach ($m in [regex]::Matches($prefs, '<long name="window_until_(\w+)" value="(\d+)"')) {
-    if ([long]$m.Groups[2].Value -gt $nowMs) { $open[$m.Groups[1].Value] = $true; Info "Admin window open right now: $($m.Groups[1].Value)" }
+    $name = $m.Groups[1].Value
+    $openedAt = if ($prefs -match ('<long name="window_opened_' + $name + '" value="(\d+)"')) { [long]$Matches[1] } else { 0 }
+    if ([long]$m.Groups[2].Value -gt $nowMs -and $nowMs -ge $openedAt) { $open[$name] = $true; Info "Admin window open right now: $name" }
 }
 
 # Allowed packages, as Keeper resolved them on this phone.
@@ -83,6 +86,17 @@ Start-Sleep -Seconds 2
 $acts = Sh 'dumpsys activity activities'
 Check 'Kiosk mode (lock task) is LOCKED' ($acts -match 'mLockTaskModeState=LOCKED')
 Check 'Home button lands on Keeper' ($acts -match "topResumedActivity=.*$([regex]::Escape($Keeper))/")
+
+# ------------------------------------------------------------------ USB debugging
+# Android forgets a PC allowed with "Always allow" after 7 days without a connection; Keeper sets
+# this to 0 (never) whenever it holds WRITE_SECURE_SETTINGS, so the PC stays allowed.
+$keeperDump = Sh "dumpsys package $Keeper"
+$adbTime = (Sh 'settings get global adb_allowed_connection_time').Trim()
+if ($keeperDump -match 'android\.permission\.WRITE_SECURE_SETTINGS: granted=true') {
+    Check 'An allowed PC stays allowed for USB debugging' ($adbTime -eq '0') "adb_allowed_connection_time=$adbTime"
+} else {
+    Info "Keeper cannot write secure settings, so an allowed PC is forgotten after 7 days (adb_allowed_connection_time=$adbTime)."
+}
 
 # ------------------------------------------------------------------ visible apps
 $visible = @(Adb shell cmd package query-activities -a android.intent.action.MAIN -c android.intent.category.LAUNCHER --components |
@@ -145,7 +159,21 @@ $extraAllow = @($allowList | Where-Object { $_ -notin $wantList -and $_ -notin $
 $missingAllow = @($wantList | Where-Object { $_ -notin $allowList })
 $okAllow = ($extraAllow.Count -eq 0 -and $missingAllow.Count -eq 0)
 Check 'Only the internet apps bypass the firewall' $okAllow ("allowlist: [" + ($allowList -join ', ') + "]  expected: [" + ($wantList -join ', ') + "]")
-if ($allowList -contains $mapsPkg) { Info 'Maps is online right now (Admin window).' }
+if ($mapsPkg -and $internet -contains $mapsPkg) { Info 'Maps is online for map downloads (an offline-first map app).' }
+elseif ($allowList -contains $mapsPkg) { Info 'Maps is online right now (Admin window).' }
+
+# ------------------------------------------------------------------ background apps
+# The internet apps keep running in the background: they cannot be force-stopped, and the
+# Notifications app is on Android's battery allowlist so deep sleep (Doze) cannot hold its checks.
+$dpDump = Sh 'dumpsys device_policy'
+foreach ($role in 'Notifications', 'Notes') {
+    if (-not $allowed[$role]) { continue }
+    Check "$role cannot be force-stopped" ($dpDump -match ('(?s)userControlDisabledPackages.{0,400}' + [regex]::Escape($allowed[$role])))
+}
+if ($allowed['Notifications']) {
+    $idle = Sh 'dumpsys deviceidle whitelist'
+    Check 'Notifications runs in deep sleep (battery allowlist)' ($idle -match [regex]::Escape($allowed['Notifications'])) 'Run tools\set-inbox.ps1 again, or: adb shell dumpsys deviceidle whitelist +com.rajadi.lockdown.notify'
+}
 
 # ------------------------------------------------------------------ restrictions
 # Only the "Effective restrictions" of the main user count. (The same names also appear in
@@ -162,12 +190,25 @@ foreach ($line in (Adb shell dumpsys user)) {
 Info ("Active restrictions: " + $effective.Count)
 function Restricted([string]$k) { $effective -contains $k }
 
-$must =@('no_install_apps', 'no_uninstall_apps', 'no_add_user', 'no_modify_accounts', 'no_config_vpn',
-    'disallow_config_private_dns', 'no_config_tethering', 'no_config_location', 'no_config_date_time',
-    'no_assist_content', 'no_content_capture', 'no_create_windows')
-foreach ($k in $must) {
-    if ($k -eq 'no_install_apps' -and $open['installs']) { Check 'Installs open from Admin (no_install_apps lifted)' (-not (Restricted $k)); continue }
-    if ($k -eq 'no_assist_content' -and $sdk -lt 35) { continue }
+# Every restriction in policy.json (this folder's copy), plus restrictionsOutsideDebug once debug
+# mode is off, plus the ones Keeper adds by itself. Names from an Android newer than the device's
+# are skipped (the same list Keeper uses for its "Not on this Android version" warnings).
+$policyFile = Join-Path $PSScriptRoot '..\app\src\main\assets\policy.json'
+$policyJson = if (Test-Path $policyFile) { Get-Content -Raw -Path $policyFile | ConvertFrom-Json } else { $null }
+Check 'policy.json found for the restriction checks' ($null -ne $policyJson) $policyFile
+$debugMode = @($report.lines | Where-Object { $_.area -eq 'Restrictions' -and $_.item -eq 'Debug mode' }).Count -gt 0
+$newerThan = @{ 'no_add_clone_profile' = 34; 'no_grant_admin' = 34; 'disallow_config_default_apps' = 34; 'no_ultra_wideband_radio' = 34; 'no_cellular_2g' = 34;
+    'no_add_private_profile' = 35; 'no_assist_content' = 35; 'no_near_field_communication_radio' = 35; 'no_sim_globally' = 35 }
+$installKeys = @('no_install_apps', 'no_install_unknown_sources', 'no_install_unknown_sources_globally')
+$must = $installKeys + @('no_config_location', 'no_wifi_tethering')
+if ($policyJson) {
+    $must += @($policyJson.restrictions)
+    if (-not $debugMode) { $must += @($policyJson.restrictionsOutsideDebug) }
+}
+foreach ($k in ($must | Where-Object { $_ } | Select-Object -Unique)) {
+    if ($newerThan.ContainsKey($k) -and $sdk -lt $newerThan[$k]) { continue }
+    if ($k -in $installKeys -and $open['installs']) { Check "Installs open from Admin ($k lifted)" (-not (Restricted $k)); continue }
+    if ($k -eq 'no_debugging_features' -and $open['usbDebugging']) { Info 'USB debugging is open from Admin, so no_debugging_features is lifted for now.'; continue }
     Check "Restriction on: $k" (Restricted $k)
 }
 
@@ -206,15 +247,22 @@ if ($btLine.detail -match '^(Safe devices only|Pairing open)') {
         }
         $bondedTails = @()
         $inBonded = $false
+        $bondedSection = $false
         foreach ($line in ($bt -split "`n")) {
-            if ($line -match '^\s*Bonded devices:') { $inBonded = $true; continue }
+            if ($line -match '^\s*Bonded devices:') { $inBonded = $true; $bondedSection = $true; continue }
             if ($inBonded) {
                 if ($line -match '((?:[0-9A-FX]{2}:){4}[0-9A-F]{2}:[0-9A-F]{2})') { $bondedTails += $Matches[1].ToUpper().Substring(12) }
                 elseif ($line -notmatch '^\s+\S') { $inBonded = $false }
             }
         }
-        $strangers = @($bondedTails | Where-Object { $_ -notin $safeTails })
-        Check 'Every paired Bluetooth device is on the safe list' ($strangers.Count -eq 0) ("paired: $($bondedTails.Count), on the list: $($safeTails.Count)" + $(if ($strangers.Count) { ", not on it: ..." + ($strangers -join ', ...') } else { '' }))
+        if ($btOn -and $safeTails.Count -gt 0 -and -not $bondedSection) {
+            # No "Bonded devices:" section at all (an empty one is fine): this phone's dump is laid out
+            # differently, and passing here would prove nothing.
+            Check 'Every paired Bluetooth device is on the safe list' $false 'cannot verify: no "Bonded devices:" section in dumpsys bluetooth_manager'
+        } else {
+            $strangers = @($bondedTails | Where-Object { $_ -notin $safeTails })
+            Check 'Every paired Bluetooth device is on the safe list' ($strangers.Count -eq 0) ("paired: $($bondedTails.Count), on the list: $($safeTails.Count)" + $(if ($strangers.Count) { ", not on it: ..." + ($strangers -join ', ...') } else { '' }))
+        }
     }
     Info "Bluetooth: $($btLine.detail)"
 }
@@ -255,6 +303,22 @@ if ($allowed['Camera']) {
 if ($mapsPkg) { Check 'Maps has location' ((Granted $mapsPkg 'ACCESS_FINE_LOCATION') -eq $true) }
 if ($allowed['Messages']) { $loc = Granted $allowed['Messages'] 'ACCESS_FINE_LOCATION'; if ($null -ne $loc) { Check 'Messages has no location' ($loc -eq $false) } }
 if ($allowed['Phone']) { Check 'Phone can use the microphone' ((Granted $allowed['Phone'] 'RECORD_AUDIO') -eq $true) }
+# The dialer and SMS app stop working (a setup screen in front of the dialpad or the chats) when
+# any phone, SMS, call log or contacts permission they ask for is missing.
+$telephony = 'CALL_PHONE', 'READ_PHONE_STATE', 'READ_PHONE_NUMBERS', 'ANSWER_PHONE_CALLS', 'ADD_VOICEMAIL', 'USE_SIP',
+    'ACCEPT_HANDOVER', 'READ_CALL_LOG', 'WRITE_CALL_LOG', 'PROCESS_OUTGOING_CALLS', 'SEND_SMS', 'RECEIVE_SMS', 'READ_SMS',
+    'RECEIVE_MMS', 'RECEIVE_WAP_PUSH', 'READ_CELL_BROADCASTS', 'READ_CONTACTS', 'WRITE_CONTACTS', 'GET_ACCOUNTS'
+foreach ($role in 'Phone', 'Messages', 'Contacts') {
+    if (-not $allowed[$role]) { continue }
+    $d = Sh "dumpsys package $($allowed[$role])"
+    # ADD_VOICEMAIL lives under com.android.voicemail.permission, the rest under android.permission.
+    $missing = @($telephony | Where-Object { $d -match ("\.permission\." + $_ + ": granted=false") })
+    Check "$role has every phone, SMS and contacts permission it asks for" ($missing.Count -eq 0) ("missing: " + ($missing -join ', '))
+}
+if ($allowed['Phone']) {
+    $bt = Granted $allowed['Phone'] 'BLUETOOTH_CONNECT'; if ($null -ne $bt) { Check 'Phone can use Bluetooth headsets and car kits' ($bt -eq $true) }
+    $cam = Granted $allowed['Phone'] 'CAMERA'; if ($null -ne $cam) { Check 'Phone has no camera' ($cam -eq $false) }
+}
 $autoDeny = @($report.lines | Where-Object { $_.item -eq 'New permission requests' -and $_.detail -eq 'Denied automatically' }).Count -gt 0
 Check 'New permission requests are denied automatically' $autoDeny
 

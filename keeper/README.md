@@ -1,8 +1,8 @@
 # Lockdown phone: Keeper
 
 Keeper turns an Android phone into a calm, single-purpose phone. It keeps a short list of apps,
-hides everything else, and lets exactly two apps reach the internet. It needs no root and no custom
-OS. It uses Android's built-in "device owner" mode, the same mode companies use for managed phones.
+hides everything else, and lets only the Notifications and Notes apps reach the internet, plus Maps
+for downloading maps. It needs no root and no custom OS. It uses Android's built-in "device owner" mode, the same mode companies use for managed phones.
 
 - Test phone: Samsung Galaxy F22, Android 13, One UI 5.1
 - Real phone: Samsung Galaxy S23 FE, Android 16, One UI 8.5
@@ -16,7 +16,7 @@ OS. It uses Android's built-in "device owner" mode, the same mode companies use 
 |---|---|---|
 | Phone, Messages (SMS), Contacts | No | Calls and texts use the cell network |
 | Clock, Calculator | No | Nothing extra |
-| Google Maps (offline areas) | No | Location (GPS) |
+| Maps (Organic Maps): works fully offline, with driving, walking, cycling and public transport directions | Map downloads only | Location (GPS) |
 | Music | No | Audio files |
 | Camera | No | Camera only, no microphone, no location. No gallery app |
 | My Files | No | Music, map data, photos, recordings |
@@ -25,6 +25,16 @@ OS. It uses Android's built-in "device owner" mode, the same mode companies use 
 | Keeper Settings | No | Volume, brightness, screen timeout |
 
 Everything else is hidden, has no internet, and has no camera, microphone, location or other sensors.
+
+**Maps downloads your area by itself.** Organic Maps (free, open source, no account, no ads)
+downloads the map of the area you are in as soon as it is open on Wi-Fi; Boston is one 96 MB
+download. Somewhere new, open Maps on Wi-Fi there and that area downloads too. It never downloads over
+mobile data without asking, and its maps do not expire. Offline it gives driving, walking, cycling and
+public transport directions (subway, train, light rail, bus, ferry), without live times or traffic.
+Saved places (a bookmark for home, for example) stay on the phone. CoMaps is the second choice: the
+same app family, but it routes by subway only. If neither is installed, Google Maps is used instead:
+it stays offline, its offline areas are downloaded by hand inside Admin's **Let Maps go online**, and
+offline it gives driving directions only.
 Assistants and AI (Google app, Gemini, Bixby, Circle to Search, Galaxy AI services), payments,
 stores, browsers, Gallery, Quick Share, Secure Folder, DeX and Modes & Routines are hidden.
 
@@ -32,8 +42,8 @@ Radios and the cable (each can be changed in `policy.json`):
 
 | | Locked phone | Opened from Admin (PIN), closes by itself |
 |---|---|---|
-| Wi-Fi | On, saved networks only. Only the two internet apps get through, on any network | **Join a Wi-Fi network** (10 min): Wi-Fi settings, and a cafe or hotel sign-in page |
-| Bluetooth | On, for the safe list only. Anything else that connects or pairs switches Bluetooth off, and Admin shows which device it was | **Pair a Bluetooth device** (10 min): what is paired when it closes becomes the safe list |
+| Wi-Fi | On, saved networks only. Only the internet apps get through, on any network | **Join a Wi-Fi network** (10 min): Wi-Fi settings, and a cafe or hotel sign-in page |
+| Bluetooth | On, for the safe list only. Anything else that connects or pairs switches Bluetooth off, and Admin shows which device it was | **Pair a Bluetooth device** (10 min): what is paired when it closes becomes the safe list, and Bluetooth restarts so only those reconnect |
 | USB | Charging and USB-C headphones. No file transfer, no USB drives or memory cards | **USB file transfer** (15 min) |
 | NFC | On; payment apps stay hidden | |
 | Hotspot, tethering | Off | |
@@ -48,26 +58,38 @@ arrive in future Android versions are blocked without changes.
 
 1. **Hiding.** Any package with an app icon or a home screen that is not on the list gets hidden,
    along with the names under `alwaysHide`. Keeper re-checks after every boot, after any app install
-   or update, and on its home screen every six hours.
+   or update, when an app it does not keep is switched on or gets an icon, and on its home screen
+   every six hours.
 2. **Kiosk mode (lock task).** Only the allowed apps can open at all, and an allowed app cannot pull
    another app's screen into its own window either (for example a Settings page from inside Maps).
    The quick settings panel is disabled. Android's Settings app cannot be opened. A short list of
    system screens may still appear: permission prompts, the in-call screen, the "open with" chooser,
-   file and ringtone pickers, emergency alerts and Samsung SOS.
-3. **Firewall.** Keeper runs an always-on VPN in lockdown mode that drops every packet. The two
-   internet apps are routed around it. If the firewall stops, lockdown mode blocks everything else.
+   file and ringtone pickers, emergency alerts and Samsung SOS. In debug mode, and while Admin's
+   **Allow USB debugging** is on, Android's "Allow USB debugging?" prompt may appear too, so a new
+   PC can be allowed. A PC allowed with "Always allow from this computer" stays allowed: Keeper
+   turns off Android's habit of forgetting it after 7 days without a connection.
+3. **Firewall.** Keeper runs an always-on VPN in lockdown mode that drops every packet. The
+   internet apps (Notifications, Notes, and Maps for map downloads) are routed around it. If the firewall stops, lockdown mode blocks everything else.
 4. **Permissions.** New permission requests are denied automatically. Each allowed app gets only the
    permissions listed for it. Every other app and service loses camera, microphone, location and the
    other sensors, except for the few system parts that emergency calls and Maps' GPS depend on.
 5. **Restrictions.** No installs, no uninstalls, no new accounts or users, no VPN or Private DNS
    changes, no date changes, no assistant screen reading, no autofill, no overlays, no file
    transfer over USB, and more. Out of debug mode: no USB debugging, no factory reset from Settings,
-   no safe mode.
-6. **Admin windows.** Every Admin switch (installs, Maps online, permission prompts, USB debugging,
+   no safe mode. A restriction that is not in force after a pass is a FAIL in the report; only one
+   that belongs to a newer Android version than the phone's is a warning.
+6. **Background apps.** Nobody can force-stop the internet apps or clear their data, and Android
+   never puts them in its "restricted" battery bucket, so messages and notes keep syncing. Deep
+   sleep (Doze) is separate: the Notifications setup script adds that app to Android's battery
+   allowlist from the PC, so right-away messages are not held for hours.
+7. **Admin windows.** Every Admin switch (installs, Maps online for Google Maps, permission prompts, USB debugging,
    USB file transfer, joining Wi-Fi, pairing Bluetooth) opens one thing for a set number of minutes
    (`maintenance.minutes` in `policy.json`) and closes by itself: an exact alarm re-applies the
-   policy on the minute, and so does the home screen if it shows after the time is up. Android
+   policy on the minute, and so does the home screen if it shows after the time is up. A restart
+   closes every window, and so does a clock set back to before a window was opened. Android
    Settings can open only inside the windows that need it.
+8. **Admin PIN first.** **Lock this phone** stays greyed out until the Admin PIN exists, so a locked
+   phone never has an Admin that anyone could claim.
 
 Every pass writes a report: what was applied, what this Android version does not support, and what
 failed. Open it from Admin.
@@ -76,8 +98,11 @@ failed. Open it from Admin.
 
 ```
 app/src/main/assets/policy.json      the whole policy: apps, permissions, radios, restrictions
+app/build.gradle.kts                 also checks policy.json before every build (checkPolicy)
 app/src/main/java/com/rajadi/lockdown/
   enforce/Enforcer.kt                applies the policy through DevicePolicyManager
+  policy/Policy.kt                   reads policy.json; keeps the last good one in case of a bad edit
+  policy/FallbackPolicy.kt           built-in policy for a phone that never read a good policy.json
   firewall/FirewallVpnService.kt     the drop-everything VPN
   ui/HomeActivity.kt                 home screen, first-run review, "Lock this phone"
   ui/AdminActivity.kt                PIN-protected switches and the last report
@@ -85,7 +110,8 @@ app/src/main/java/com/rajadi/lockdown/
   Keeper.kt, KeeperApp.kt            background work, package watcher
   state/PermissionLedger.kt          remembers permissions taken, so removal gives them back
   receivers/BootReceiver.kt          re-applies after restart and after Keeper is updated
-  receivers/DebugRemoveReceiver.kt   adb-only removal while debugMode is on
+  receivers/WindowCloseReceiver.kt   closes Admin windows on time, and re-checks them when the clock changes
+  receivers/DebugRemoveReceiver.kt   removal from the PC while debugMode is on
 tools/verify-lockdown.ps1            checks the lockdown on a connected phone or emulator
 ```
 
@@ -140,14 +166,19 @@ either. This needs one permission from the PC (setup step 5). Set `"animations":
    If the first attempt failed, Keeper is left as a plain admin. Uninstall and reinstall Keeper
    before trying again.
 
-   Then let Keeper switch off animations for the whole phone (a device owner cannot give itself
-   this permission):
+   Then let Keeper switch off animations for the whole phone and keep this PC allowed for USB
+   debugging (a device owner cannot give itself this permission). When the phone asks "Allow USB
+   debugging?", tick **Always allow from this computer**:
    ```
    adb shell pm grant com.rajadi.lockdown android.permission.WRITE_SECURE_SETTINGS
    ```
-6. If Maps needs a Google account, sign in now. Then download the offline map areas in Maps.
-7. Open Keeper. It lists which apps it found. Tap **Lock this phone**.
-8. Long-press the clock to open Admin and create the Admin PIN. Read the report.
+6. Install **Organic Maps** from Google Play (free, no account). Once the phone is locked, open Maps
+   at home on Wi-Fi: the Boston map downloads by itself. Then, once, get the whole state: Menu >
+   Download Maps > search Massachusetts > **Download all** (5 maps, about 230 MB on the phone).
+   No other app can start a download inside Organic Maps, so this one tap stays a manual step.
+7. Open Keeper. It lists which apps it found. Tap **Create the Admin PIN** and choose it; Keeper
+   comes back to the list. **Lock this phone** stays greyed out until the PIN exists.
+8. Tap **Lock this phone**. Long-press the clock to open Admin (PIN) and read the report.
 9. The F22 has no T-Mobile data, so in Admin turn on **Wi-Fi for testing**. Apps stay firewalled.
 
 ## Test checklist
@@ -164,10 +195,11 @@ Then check by hand what a script cannot:
 - [ ] Home shows only the allowed apps. The app drawer, Play Store and Settings cannot be reached.
 - [ ] Pull down the status bar: notifications show, quick settings toggles do not.
 - [ ] Calls in and out, SMS in and out, emergency dialer from the lock screen.
-- [ ] Maps finds your location with Wi-Fi testing off, and shows offline areas.
+- [ ] Maps finds your location. Opened on Wi-Fi, it downloads the map of where you are without a
+      tap. With Wi-Fi and mobile data off, it still shows the map and gives walking directions.
 - [ ] Camera takes photos. Tapping the thumbnail does nothing (no gallery).
 - [ ] My Files opens music and photos.
-- [ ] Any non-internet app (for example Maps with Admin's Maps switch off) cannot load anything online.
+- [ ] Any non-internet app (for example Camera or Clock) cannot load anything online.
 - [ ] Install the Notifications or Notes app with **Allow app installs** on: it appears, is online,
       and installs are blocked again once the switch is off.
 - [ ] Long-press the power button: Bixby or Gemini does not open.
@@ -179,7 +211,7 @@ Then check by hand what a script cannot:
 - [ ] USB: plugged into a PC, the phone only charges and the PC sees no files. USB-C headphones
       play. Inside **USB file transfer**, the PC can copy music.
 - [ ] Each Admin window closes by itself at the time it shows.
-- [ ] Restart the phone: everything is still locked.
+- [ ] Restart the phone: everything is still locked, and every Admin window is closed.
 - [ ] Admin report shows no FAIL lines. WARN lines say what this Android version cannot do.
 - [ ] **Remove lockdown** in Admin brings the phone back to normal.
 
@@ -254,9 +286,66 @@ To try the safe list without a second Bluetooth device (debug mode only):
 adb shell am broadcast -a com.rajadi.lockdown.action.TEST_UNKNOWN_BLUETOOTH -n com.rajadi.lockdown/.receivers.DebugRemoveReceiver
 ```
 
-On Android 13 the report lists five restrictions as not supported (`no_add_private_profile`,
+On Android 13 the report lists five restrictions as not on this Android version (`no_add_private_profile`,
 `no_assist_content`, `no_grant_admin`, `disallow_config_default_apps`, `no_ultra_wideband_radio`).
 They belong to newer Android versions; the apps they would cover are hidden anyway.
+
+17 Nov 2026, Maps that downloads itself (Android 16 emulator, location set to Boston, Wi-Fi):
+
+| Check | Result |
+|---|---|
+| CoMaps installed inside **Allow app installs**: Keeper picks it as Maps, gives it location and the internet, hides Google Maps | Pass |
+| First open: the F-Droid build asks once for the world overview map (59 MB; the Google Play build has it built in) | Pass |
+| Boston map (`US_Massachusetts_Boston.mwm`, 100 MB) downloaded by itself seconds after the map opened, with its box left unticked | Pass |
+| Admin no longer shows **Let Maps go online** | Pass |
+| Notifications, Notes and Maps cannot be force-stopped; Notifications is on the battery allowlist | Pass |
+| `verify-lockdown.ps1` | 57 passed, 0 failed (Android 13 emulator: 53, it has no Notifications or Notes installed) |
+
+19 Nov 2026, Organic Maps as Maps (Android 16 emulator, location set to Boston, Wi-Fi):
+
+| Check | Result |
+|---|---|
+| Organic Maps installed next to CoMaps: Keeper picks Organic Maps as Maps, gives it location and the internet, keeps it from being force-stopped, hides CoMaps | Pass |
+| Boston map (`US_Massachusetts_Boston.mwm`, 96 MB) downloaded by itself after the one-time world map (F-Droid build), its box left unticked | Pass |
+| Downtown Crossing to Harvard Square by transit: Red Line from Park Street, 16 min | Pass |
+| Harvard Square to Watertown Square by transit: bus 71, 37 min | Pass |
+| Northeastern to Harvard Square by transit: Green Line E 6 stops to Park Street, Red Line 4 stops, 23 min | Pass |
+| An address (360 Huntington Avenue) found by search and saved to My Places | Pass |
+| **Download all** for Massachusetts: Barnstable, Boston, Plymouth, Springfield and Worcester maps, 232 MB on the phone | Pass |
+| A Chipotle's opening hours, phone and website shown from the downloaded map, no internet needed | Pass |
+| `verify-lockdown.ps1` | 76 passed, 0 failed |
+
+17-18 Nov 2026, fixes from an independent audit:
+
+- The "Allow USB debugging?" prompt for a new PC was blocked by kiosk mode, and Android forgets an
+  allowed PC after 7 days without a connection, which would have shut the adb escape hatch and the
+  update path. The prompt may now appear in debug mode and while **Allow USB debugging** is on, and an
+  allowed PC stays allowed (put back to Android's 7 days by **Remove lockdown**). The check script
+  tests it.
+- A mistake in `policy.json` crashed the home screen, the boot pass and the adb escape hatch. The
+  build now checks the file first; on the phone Keeper falls back to the last good policy (or a
+  built-in Phone, Messages, Contacts and Clock one) and the report shows a FAIL.
+- A restriction Android did not apply showed as a warning only. It is now a FAIL, except names from a
+  newer Android version, and the check script tests every restriction in `policy.json`.
+- The phone could be locked before the Admin PIN existed, leaving Admin to whoever opened it first.
+  **Lock this phone** now waits for the PIN.
+- Permissions taken were written down only at the end of a pass, so one that stopped halfway lost
+  them. Each one is now written down before it is taken, and **Remove lockdown** keeps (and reports)
+  any it could not give back.
+- The check script now fails with "cannot verify" when it cannot find the list of paired Bluetooth
+  devices, instead of passing.
+- An app switched on later (for example by a SIM change) is now hidden at once, not at the next check.
+- A restart now closes every Admin window, and a clock set back to before a window opened closes it.
+- Comments and docs no longer say only adb can send the debug commands: some privileged apps that
+  came with the phone can too, which is why they only work in debug mode.
+- A device that connected without pairing while **Pair a Bluetooth device** was open stayed
+  connected afterwards. Bluetooth now restarts when the window closes (after the call, if one is
+  on), so every link drops and only devices on the safe list reconnect, within seconds.
+
+| Emulator | `verify-lockdown.ps1` | Also checked |
+|---|---|---|
+| Android 16 (API 36) | 76 passed, 0 failed (now checks every restriction in `policy.json`) | Closing **Pair a Bluetooth device** took the safe list and restarted Bluetooth; System UI on the kiosk list in debug mode; allowed PCs kept; no repeat passes from the new app-change watcher; a broken `policy.json` (a stray comma, `"wifi": "on"`) stops the build with the line or value named |
+| Android 13 (API 33) | 67 passed, 0 failed, also after a restart | The five newer-Android restriction names show as "Not on this Android version", not failures; a restart closed an open **Allow app installs** window and blocked installs again |
 
 Not covered by the emulator: calls and SMS on a real network, Samsung's own apps and AI features,
 NFC hardware, eSIM, battery behaviour. Those need the F22 and then the S23 FE.
@@ -274,12 +363,15 @@ NFC hardware, eSIM, battery behaviour. Those need the F22 and then the S23 FE.
 5. To update Keeper later, with debug mode off: Admin > **Allow USB debugging** and **Allow app
    installs**, `adb install -r`, then switch both off. If the report says USB debugging is still
    off, Android Settings is open while that switch is on: turn on USB debugging in Developer options.
+   The PC allowed during setup stays allowed; a new PC can be allowed while the switch is on.
 
 ## Undo
 
 - While `debugMode` is true: Admin > **Remove lockdown**. Nothing on the phone is deleted, and
   every permission Keeper took is given back.
-- Forgot the Admin PIN while `debugMode` is true: from the PC (only adb can send this; apps cannot)
+- Forgot the Admin PIN while `debugMode` is true: from the PC. Apps installed later cannot send
+  this; a few privileged apps that came with the phone could, which is why it works only in debug
+  mode. The PC allowed during setup stays allowed, and a new PC can be allowed in debug mode.
   ```
   adb shell am broadcast -a com.rajadi.lockdown.action.REMOVE_LOCKDOWN -n com.rajadi.lockdown/.receivers.DebugRemoveReceiver
   ```
@@ -292,15 +384,27 @@ Edit `app/src/main/assets/policy.json` and rebuild. Each app role lists package 
 preference: Samsung first, then Google and plain Android names. If none is installed, the `find`
 fallbacks look the app up the standard Android way (`default:dialer`, `default:sms`,
 `category:...`, `action:...`), accepting only apps that came with the phone. Anything under
-`alwaysHide` is never picked, so a streaming app cannot become the Music app. Restriction names
-this Android version does not know are reported and skipped, so names for newer versions can be
-added safely.
+`alwaysHide` is never picked, so a streaming app cannot become the Music app. A restriction from a
+newer Android version than the phone's is a warning in the report (Keeper and the check script keep a
+short list of those); any other name that does not take effect, a typo included, is a FAIL.
+
+The build checks `policy.json` before anything else and stops on a mistake: a comma before `]` or
+`}`, a missing comma, `"wifi": "on"`, `"internet": "yes"`, or a switch such as `debugMode` that is
+not `true` or `false`. Run it alone with `gradlew.bat :app:checkPolicy`. If a broken file still
+reaches the phone, Keeper keeps using the last policy it read there (or a built-in one with Phone,
+Messages, Contacts and Clock only), the report shows a FAIL, and Admin and the adb escape hatch keep
+working.
 
 ## Known limits
 
 - **Google push notifications** run through Google Play services, which stays offline. The
   Notifications app keeps its own connection to your server instead.
-- **Google Maps offline areas** must be refreshed at least once a year: Admin > Let Maps go online.
+- **Organic Maps has no live times:** transit routes come from the map, not from timetables, so
+  there are no "next bus in 4 minutes" times, no delays and no traffic. Check live times on the PC
+  before a bus trip if they matter.
+- **Google Maps instead of Organic Maps:** offline areas need a signed-in Google account, give driving
+  directions only, are downloaded by hand inside Admin > Let Maps go online, and must be refreshed
+  there at least once a year. Organic Maps needs none of that.
 - **Security updates** are postponed. Allow them on purpose during a maintenance window.
 - **NFC** is on by default. If you set it off, it can only be forced off on Android 15 and newer.
   The F22 has no NFC. The S23 FE runs Android 16.
@@ -308,6 +412,11 @@ added safely.
   these. The report says so. Turn on Admin > Allow permission prompts, allow them once, switch it off.
 - **No photo grid anywhere:** the system photo picker is blocked with the gallery, so Messages cannot
   attach a photo. Add `com.google.android.providers.media.module` to `lockTaskExtras` to allow it.
+- **A clock set back a little** while an Admin window is open stretches the window by that much. A
+  step back past the time the window was opened closes it, and a restart closes them all.
+- **Debug mode is for testing only:** besides adb, a few privileged apps that came with the phone can
+  send the debug commands (remove the lockdown, test Bluetooth).
+
 ## Next
 
 - Notifications app (`com.rajadi.lockdown.notify`): built in [../notifications](../notifications/README.md),

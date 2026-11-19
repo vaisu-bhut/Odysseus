@@ -21,10 +21,19 @@ data class AppRule(
     val support: List<String>,
     /** Runtime permissions this app gets. Every other runtime permission it asks for is denied. */
     val permissions: Set<String>,
-    /** True only for the apps that may reach the internet. */
+    /** True only for the apps that may reach the internet, whichever package is picked. */
     val internet: Boolean,
+    /**
+     * Packages of this role that may reach the internet even though [internet] is false
+     * ("internet": [...] in policy.json). Used for Maps: the offline-first map apps go online
+     * only to download maps, while Google Maps stays offline.
+     */
+    val internetPackages: Set<String>,
     val showOnHome: Boolean,
-)
+) {
+    /** True when [pkg], picked for this role, may reach the internet. */
+    fun isOnline(pkg: String): Boolean = internet || pkg in internetPackages
+}
 
 /** "wifi" in policy.json: false, "saved" or true. */
 enum class WifiMode {
@@ -140,6 +149,11 @@ object PolicyParser {
                 usbTransferHelpers = maintenance.strings("usbTransferHelpers"),
             ),
             apps = root.getJSONArray("apps").objects().map { app ->
+                // true, false, or a list of the role's packages that may go online.
+                val internet = app.opt("internet")
+                if (internet != null && internet !is Boolean && internet !is JSONArray) {
+                    throw IllegalArgumentException("apps[].internet must be true, false or a list of packages, not $internet")
+                }
                 AppRule(
                     role = app.getString("role"),
                     label = app.getString("label"),
@@ -147,7 +161,8 @@ object PolicyParser {
                     find = app.strings("find"),
                     support = app.strings("support"),
                     permissions = app.strings("permissions").toSet(),
-                    internet = app.optBoolean("internet", false),
+                    internet = internet == true,
+                    internetPackages = if (internet is JSONArray) app.strings("internet").toSet() else emptySet(),
                     showOnHome = app.optBoolean("showOnHome", true),
                 )
             },
@@ -169,16 +184,43 @@ object PolicyParser {
     private fun JSONArray.objects(): List<JSONObject> = List(length()) { getJSONObject(it) }
 }
 
-/** Loads the policy bundled in assets/policy.json. */
+/**
+ * Loads the policy bundled in assets/policy.json. It never throws: the home screen, the boot pass
+ * and the adb escape hatch all start here. A policy.json that cannot be read (the build checks it,
+ * so this needs a bad file to get past that) is replaced by the last one that was read on this
+ * phone, or by [FallbackPolicy] if there is none, and [problem] says so for the next report.
+ */
 object PolicyStore {
+    private const val PREFS = "keeper_policy"
+    private const val KEY_LAST_GOOD = "last_good"
+
     @Volatile
     private var cached: Policy? = null
 
+    /** Why policy.json could not be used, and what is used instead; null when it was read. */
+    @Volatile
+    var problem: String? = null
+        private set
+
     fun get(context: Context): Policy =
         cached ?: synchronized(this) {
-            cached ?: load(context).also { cached = it }
+            cached ?: load(context.applicationContext).also { cached = it }
         }
 
-    private fun load(context: Context): Policy =
-        context.assets.open("policy.json").bufferedReader().use { PolicyParser.parse(it.readText()) }
+    private fun load(context: Context): Policy {
+        val prefs = runCatching { context.getSharedPreferences(PREFS, Context.MODE_PRIVATE) }.getOrNull()
+        val text = runCatching { context.assets.open("policy.json").bufferedReader().use { it.readText() } }
+        val parsed = text.mapCatching { PolicyParser.parse(it) }
+        parsed.getOrNull()?.let { policy ->
+            val good = text.getOrNull()
+            runCatching { if (prefs != null && good != null && prefs.getString(KEY_LAST_GOOD, null) != good) prefs.edit().putString(KEY_LAST_GOOD, good).commit() }
+            problem = null
+            return policy
+        }
+        val error = parsed.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName } ?: "unknown error"
+        val lastGood = runCatching { prefs?.getString(KEY_LAST_GOOD, null)?.let { PolicyParser.parse(it) } }.getOrNull()
+        problem = "policy.json could not be read: $error. " +
+            if (lastGood != null) "Using the last good policy." else "Using the built-in fallback: Phone, Messages, Contacts and Clock only."
+        return lastGood ?: FallbackPolicy.policy
+    }
 }

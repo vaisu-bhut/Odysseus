@@ -48,16 +48,29 @@
       "packages": ["com.samsung.android.dialer", "com.google.android.dialer", "com.android.dialer"],
       "find": ["default:dialer"],
       "support": ["com.samsung.android.incallui", "com.android.server.telecom"],
+      "_permissions": "Phone and Messages get every phone, SMS, call log and contacts permission: the default dialer and SMS app refuse to work without all of them (Google's Phone app hides the dialpad behind 'Set Phone as default', Messages behind 'You're almost done'). Phone also gets the microphone, and Bluetooth for car kits and headsets. Neither gets camera or location.",
       "permissions": [
         "android.permission.CALL_PHONE",
         "android.permission.READ_PHONE_STATE",
         "android.permission.READ_PHONE_NUMBERS",
         "android.permission.ANSWER_PHONE_CALLS",
+        "com.android.voicemail.permission.ADD_VOICEMAIL",
+        "android.permission.USE_SIP",
+        "android.permission.ACCEPT_HANDOVER",
         "android.permission.READ_CALL_LOG",
         "android.permission.WRITE_CALL_LOG",
+        "android.permission.PROCESS_OUTGOING_CALLS",
+        "android.permission.SEND_SMS",
+        "android.permission.RECEIVE_SMS",
+        "android.permission.READ_SMS",
+        "android.permission.RECEIVE_MMS",
+        "android.permission.RECEIVE_WAP_PUSH",
+        "android.permission.READ_CELL_BROADCASTS",
         "android.permission.READ_CONTACTS",
         "android.permission.WRITE_CONTACTS",
+        "android.permission.GET_ACCOUNTS",
         "android.permission.RECORD_AUDIO",
+        "android.permission.BLUETOOTH_CONNECT",
         "android.permission.POST_NOTIFICATIONS"
       ]
     },
@@ -72,9 +85,17 @@
         "android.permission.READ_SMS",
         "android.permission.RECEIVE_MMS",
         "android.permission.RECEIVE_WAP_PUSH",
+        "android.permission.READ_CELL_BROADCASTS",
+        "android.permission.CALL_PHONE",
         "android.permission.READ_PHONE_STATE",
         "android.permission.READ_PHONE_NUMBERS",
+        "android.permission.ANSWER_PHONE_CALLS",
+        "com.android.voicemail.permission.ADD_VOICEMAIL",
+        "android.permission.READ_CALL_LOG",
+        "android.permission.WRITE_CALL_LOG",
         "android.permission.READ_CONTACTS",
+        "android.permission.WRITE_CONTACTS",
+        "android.permission.GET_ACCOUNTS",
         "android.permission.POST_NOTIFICATIONS"
       ]
     },
@@ -83,11 +104,17 @@
       "label": "Contacts",
       "packages": ["com.samsung.android.app.contacts", "com.google.android.contacts", "com.android.contacts"],
       "find": ["category:android.intent.category.APP_CONTACTS"],
+      "_permissions": "Contacts closes itself at once without accounts and phone numbers, so it gets the same phone and contacts set as Phone and Messages.",
       "permissions": [
         "android.permission.READ_CONTACTS",
         "android.permission.WRITE_CONTACTS",
+        "android.permission.GET_ACCOUNTS",
         "android.permission.CALL_PHONE",
-        "android.permission.READ_PHONE_STATE"
+        "android.permission.READ_PHONE_STATE",
+        "android.permission.READ_PHONE_NUMBERS",
+        "android.permission.READ_CALL_LOG",
+        "android.permission.WRITE_CALL_LOG",
+        "android.permission.POST_NOTIFICATIONS"
       ]
     },
     {
@@ -107,8 +134,11 @@
     {
       "role": "maps",
       "label": "Maps",
-      "packages": ["com.google.android.apps.maps"],
+      "_packages": "Organic Maps first (free, open source, no account or ads): it works fully offline with driving, walking, cycling and public transport directions (subway, train, light rail, bus, ferry; no live times), and downloads the map of the area you are in by itself whenever it is open on Wi-Fi. CoMaps works the same way but routes by subway only. Google Maps is the fallback: offline it only gives driving directions, and its offline areas are downloaded by hand while Admin's Maps switch is on.",
+      "packages": ["app.organicmaps", "app.comaps.google", "app.comaps.fdroid", "com.google.android.apps.maps"],
       "find": ["category:android.intent.category.APP_MAPS"],
+      "_internet": "Only these map apps are online, and they use it only to download maps: there is nothing to scroll, no account and no ads. They download by themselves on Wi-Fi only; on mobile data they ask first. Google Maps stays offline.",
+      "internet": ["app.organicmaps", "app.comaps.google", "app.comaps.fdroid"],
       "permissions": [
         "android.permission.ACCESS_FINE_LOCATION",
         "android.permission.ACCESS_COARSE_LOCATION",
@@ -278,7 +308,7 @@
     "com.android.bluetooth"
   ],
 
-  "_restrictions": "Android user restrictions. Wi-Fi, Bluetooth, NFC, install and location restrictions are added by Keeper from the radios block and the Admin switches. Unknown names are reported as not supported and skipped, so names for newer Android versions can be listed here safely.",
+  "_restrictions": "Android user restrictions. Wi-Fi, Bluetooth, NFC, install and location restrictions are added by Keeper from the radios block and the Admin switches. A name from a newer Android version than the phone's is a warning (Keeper and the check script keep a short list of those); any other name that is not in force afterwards, a typo included, is a failure in the report.",
   "restrictions": [
     "no_uninstall_apps",
     "no_control_apps",

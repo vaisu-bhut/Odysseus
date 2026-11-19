@@ -31,6 +31,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -55,6 +56,7 @@ import androidx.core.graphics.drawable.toBitmap
 import com.rajadi.lockdown.Keeper
 import com.rajadi.lockdown.enforce.Enforcer
 import com.rajadi.lockdown.policy.PolicyStore
+import com.rajadi.lockdown.state.AdminPin
 import com.rajadi.lockdown.state.KeeperState
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -74,6 +76,8 @@ class HomeActivity : ComponentActivity() {
     private var tiles by mutableStateOf<List<Tile>>(emptyList())
     private var review by mutableStateOf<List<ReviewRow>>(emptyList())
     private var working by mutableStateOf(false)
+    /** The phone can only be locked once the Admin PIN exists. Checked again each time Home shows. */
+    private var pinSet by mutableStateOf(false)
     /** Goes up each time Home comes to the front, so the screen starts at the top again. */
     private var shown by mutableStateOf(0)
 
@@ -88,7 +92,13 @@ class HomeActivity : ComponentActivity() {
                 when (mode) {
                     Mode.LOADING -> Box(Modifier.page())
                     Mode.NOT_OWNER -> NotOwnerScreen()
-                    Mode.READY -> ReviewScreen(review, working, onLock = ::lockPhone)
+                    Mode.READY -> ReviewScreen(
+                        review, working, pinSet,
+                        onLock = ::lockPhone,
+                        onCreatePin = {
+                            startActivity(Intent(this, AdminActivity::class.java).putExtra(AdminActivity.EXTRA_CREATE_PIN, true))
+                        },
+                    )
                     Mode.LOCKED -> HomeScreen(
                         shown = shown,
                         tiles = tiles,
@@ -137,7 +147,10 @@ class HomeActivity : ComponentActivity() {
             if (am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE) runCatching { stopLockTask() }
         }
         when (mode) {
-            Mode.READY -> review = enforcer.resolve(policy).map { ReviewRow(it.rule.label, it.pkg, it.rule.internet, it.sharedWith) }
+            Mode.READY -> {
+                pinSet = AdminPin.isSet(this)
+                review = enforcer.resolve(policy).map { ReviewRow(it.rule.label, it.pkg, it.online, it.sharedWith) }
+            }
             Mode.LOCKED -> {
                 val ready = cachedTiles
                 if (ready != null) tiles = ready
@@ -157,6 +170,11 @@ class HomeActivity : ComponentActivity() {
     }
 
     private fun lockPhone() {
+        // Without a PIN, whoever opened Admin first would make one and own the phone.
+        if (!AdminPin.isSet(this)) {
+            pinSet = false
+            return
+        }
         working = true
         KeeperState(this).locked = true
         Keeper.applyAsync(this, "first lock") {
@@ -178,7 +196,7 @@ class HomeActivity : ComponentActivity() {
                     val pkg = resolved.pkg ?: return@mapNotNull null
                     if (pm.getLaunchIntentForPackage(pkg) == null) return@mapNotNull null
                     val icon = runCatching { pm.getApplicationIcon(pkg).toBitmap(96, 96).asImageBitmap() }.getOrNull()
-                    Tile(resolved.rule.label, pkg, icon, resolved.rule.internet)
+                    Tile(resolved.rule.label, pkg, icon, resolved.online)
                 }
                 .distinctBy { it.pkg }
             cachedTiles = built
@@ -314,7 +332,7 @@ private fun HomeScreen(
 }
 
 @Composable
-private fun ReviewScreen(rows: List<ReviewRow>, working: Boolean, onLock: () -> Unit) {
+private fun ReviewScreen(rows: List<ReviewRow>, working: Boolean, pinSet: Boolean, onLock: () -> Unit, onCreatePin: () -> Unit) {
     FitOrScroll(top = {
         Text("Ready to lock", color = KeeperColors.ink, fontSize = 30.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(8.dp))
@@ -353,7 +371,22 @@ private fun ReviewScreen(rows: List<ReviewRow>, working: Boolean, onLock: () -> 
         }
     }, bottom = {
         Spacer(Modifier.height(16.dp))
-        Button(onClick = onLock, enabled = !working, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), shape = RoundedCornerShape(10.dp)) {
+        if (!pinSet) {
+            // The PIN comes first: a locked phone without one would let anyone make it and take over Admin.
+            Text(
+                "Create the Admin PIN first. Locking needs it, so nobody else can open Admin.",
+                color = KeeperColors.warn,
+                fontSize = 14.sp,
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = onCreatePin,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                shape = RoundedCornerShape(10.dp),
+            ) { Text("Create the Admin PIN", fontSize = 17.sp) }
+            Spacer(Modifier.height(8.dp))
+        }
+        Button(onClick = onLock, enabled = !working && pinSet, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), shape = RoundedCornerShape(10.dp)) {
             Text(if (working) "Locking..." else "Lock this phone", fontSize = 17.sp)
         }
         Spacer(Modifier.height(8.dp))

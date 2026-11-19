@@ -10,12 +10,18 @@ import com.rajadi.lockdown.state.KeeperState
 
 /**
  * Closes Admin's maintenance windows (installs, USB transfer, joining Wi-Fi, pairing Bluetooth...)
- * when their time is up, by re-applying the policy. Not exported: only Keeper's own alarm sends it.
- * The home screen also re-applies when it sees a window past its time, in case the alarm is late.
+ * when their time is up, by re-applying the policy. Not exported: only Keeper's own alarm and
+ * Android's clock broadcasts reach it. A clock set back to before a window opened closes that
+ * window, so a clock change starts a pass while any window is stored. The home screen also
+ * re-applies when it sees a window past its time, in case the alarm is late.
  */
 class WindowCloseReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        Keeper.applyAsync(context, "maintenance window closed")
+        when (intent.action) {
+            Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED ->
+                if (KeeperState(context).hasStoredWindow()) Keeper.applyAsync(context, "clock changed")
+            else -> Keeper.applyAsync(context, "maintenance window closed")
+        }
     }
 
     companion object {

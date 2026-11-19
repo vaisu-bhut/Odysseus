@@ -84,12 +84,19 @@
             </intent-filter>
         </receiver>
 
-        <!-- Closes Admin's maintenance windows when their time is up. Only Keeper's own alarm can send it. -->
+        <!-- Closes Admin's maintenance windows when their time is up, and re-checks them when the
+             clock changes. Not exported: only Keeper's own alarm and Android's clock broadcasts reach it. -->
         <receiver
             android:name=".receivers.WindowCloseReceiver"
-            android:exported="false" />
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
 
-        <!-- Testing escape hatch (debug mode only). Only adb's shell holds DUMP, so no app can send this. -->
+        <!-- Testing commands (debug mode only; debug mode is for testing). The sender must hold DUMP:
+             adb's shell has it, and so do some privileged apps that came with the phone. -->
         <receiver
             android:name=".receivers.DebugRemoveReceiver"
             android:exported="true"

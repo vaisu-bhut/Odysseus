@@ -11,8 +11,10 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.pm.PermissionInfo
 import android.location.LocationManager
+import android.media.AudioManager
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.UserManager
 import android.provider.Settings
 import android.provider.Telephony
 import android.telecom.TelecomManager
@@ -22,6 +24,7 @@ import com.rajadi.lockdown.firewall.FirewallVpnService
 import com.rajadi.lockdown.policy.AppRule
 import com.rajadi.lockdown.policy.BluetoothMode
 import com.rajadi.lockdown.policy.Policy
+import com.rajadi.lockdown.policy.PolicyStore
 import com.rajadi.lockdown.policy.WifiMode
 import com.rajadi.lockdown.radios.BluetoothGuard
 import com.rajadi.lockdown.state.KeeperState
@@ -36,7 +39,16 @@ import java.util.Date
  * [sharedWith] names an earlier role that resolved to the same package (on some brands the
  * dialer and contacts are one app). Such a role adds its permissions but no second home tile.
  */
-data class ResolvedApp(val rule: AppRule, val pkg: String?, val support: List<String>, val sharedWith: String?)
+data class ResolvedApp(val rule: AppRule, val pkg: String?, val support: List<String>, val sharedWith: String?) {
+    /** True when the package picked for this role may reach the internet. */
+    val online: Boolean get() = pkg != null && rule.isOnline(pkg)
+}
+
+/** What the last pass kept visible (allowed apps and system parts), for the package watcher. */
+object LastPass {
+    @Volatile
+    var kept: Set<String> = emptySet()
+}
 
 /**
  * Applies the policy through Android's device owner APIs. The rule is default deny:
@@ -103,6 +115,9 @@ class Enforcer(context: Context) {
             report.fail("Setup", "Device owner", "Keeper is not the device owner yet. Run the setup command from the README.")
             return report
         }
+        // A policy.json that could not be read: the pass goes on with the last good policy (or the
+        // built-in fallback), and says so as a failure.
+        PolicyStore.problem?.let { report.fail("Policy", "policy.json", it) }
         val apps = resolve(policy)
         apps.forEach { app ->
             when {
@@ -110,12 +125,13 @@ class Enforcer(context: Context) {
                 else -> report.ok(
                     "Apps", app.rule.label,
                     app.pkg +
-                        (if (app.rule.internet) " (internet)" else "") +
+                        (if (app.online) " (internet)" else "") +
                         (app.sharedWith?.let { " (same app as $it)" } ?: ""),
                 )
             }
         }
         step(report, "Animations") { applyAnimations(policy, report) }
+        step(report, "USB debugging") { applyAdbAuthorization(report) }
         // Each radio is its own step, so one failing cannot leave the next one unapplied.
         step(report, "Radios") { applyWifi(policy, state, report) }
         step(report, "Radios") { applyBluetooth(policy, state, report) }
@@ -127,6 +143,7 @@ class Enforcer(context: Context) {
         // Android Settings and any extra internet access end within a second, not after the slow steps.
         step(report, "Kiosk mode") { applyLockTask(policy, state, apps, report) }
         step(report, "Firewall") { applyFirewall(policy, apps, state, report) }
+        step(report, "Background apps") { applyBackgroundApps(apps, report) }
         step(report, "USB") { reportUsb(policy, state, report) }
         step(report, "Packages") { sweepPackages(policy, apps, report) }
         step(report, "Permissions") { applyPermissions(policy, state, apps, report) }
@@ -157,6 +174,10 @@ class Enforcer(context: Context) {
             ctx.stopService(Intent(ctx, FirewallVpnService::class.java))
             report.ok("Firewall", "Off")
         }
+        step(report, "Background apps") {
+            dpm.setUserControlDisabledPackages(admin, emptyList())
+            report.ok("Background apps", "Normal")
+        }
         step(report, "Restrictions") {
             val keys = LinkedHashSet<String>().apply {
                 addAll(managedRestrictions(policy))
@@ -180,10 +201,16 @@ class Enforcer(context: Context) {
         step(report, "Permissions") {
             dpm.setPermissionPolicy(admin, DevicePolicyManager.PERMISSION_POLICY_PROMPT)
             // Give back what Keeper took. Setting a permission back to "default" alone would only
-            // unlock it, leaving it denied.
+            // unlock it, leaving it denied. Ones that cannot be given back stay on the list (and
+            // in the report); an app that is no longer installed has nothing to give back to.
             var given = 0
+            val notGiven = mutableListOf<Pair<String, String>>()
             for ((pkg, perm) in PermissionLedger.all(ctx)) {
-                if (setGrant(pkg, perm, DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED)) given++
+                when {
+                    !isInstalled(pkg) -> Unit
+                    setGrant(pkg, perm, DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED) -> given++
+                    else -> notGiven += pkg to perm
+                }
             }
             for (pkg in installedPackages()) {
                 for (perm in requestedRuntimePermissions(pkg)) {
@@ -194,8 +221,16 @@ class Enforcer(context: Context) {
                     }
                 }
             }
-            PermissionLedger.clear(ctx)
+            PermissionLedger.keepOnly(ctx, notGiven)
             report.ok("Permissions", "Back to normal prompts", "$given permissions given back")
+            if (notGiven.isNotEmpty()) {
+                report.fail(
+                    "Permissions", "Not given back",
+                    "${notGiven.size}, kept on the list: " +
+                        notGiven.take(10).joinToString { "${it.first} ${it.second.substringAfterLast('.')}" } +
+                        if (notGiven.size > 10) ", ..." else "",
+                )
+            }
         }
         step(report, "Keyboards and accessibility") {
             dpm.setPermittedInputMethods(admin, null)
@@ -218,6 +253,12 @@ class Enforcer(context: Context) {
             if (canWriteSystemSettings()) {
                 ANIMATION_KEYS.forEach { runCatching { Settings.Global.putFloat(ctx.contentResolver, it, 1f) } }
                 report.ok("Animations", "Back to normal")
+            }
+        }
+        step(report, "USB debugging") {
+            if (canWriteSystemSettings()) {
+                Settings.Global.putLong(ctx.contentResolver, ADB_ALLOWED_CONNECTION_TIME, ADB_DEFAULT_CONNECTION_TIME)
+                report.ok("USB debugging", "Allowed PCs", "Back to Android's default: forgotten after 7 days without a connection.")
             }
         }
         step(report, "Device owner") {
@@ -248,6 +289,29 @@ class Enforcer(context: Context) {
                 "Animations", "Still on",
                 "Keeper needs one permission, given from the PC: adb shell pm grant $self android.permission.WRITE_SECURE_SETTINGS",
             )
+        }
+    }
+
+    // ---------------------------------------------------------- USB debugging
+
+    /**
+     * Android forgets a PC allowed with "Always allow from this computer" once it has not connected
+     * for 7 days, and its "Allow USB debugging?" prompt can only appear while kiosk mode lets the
+     * system UI open (debug mode, or Admin's USB debugging window). At 0 an allowed PC stays allowed,
+     * so the adb escape hatch and updating Keeper keep working on a phone that rarely meets its PC.
+     */
+    private fun applyAdbAuthorization(report: Report) {
+        if (!canWriteSystemSettings()) {
+            return report.warn(
+                "USB debugging", "Allowed PCs",
+                "Android forgets an allowed PC after 7 days without a connection. To keep it allowed, Keeper needs one permission from the PC: adb shell pm grant $self android.permission.WRITE_SECURE_SETTINGS",
+            )
+        }
+        runCatching { Settings.Global.putLong(ctx.contentResolver, ADB_ALLOWED_CONNECTION_TIME, 0L) }
+        if (Settings.Global.getLong(ctx.contentResolver, ADB_ALLOWED_CONNECTION_TIME, -1L) == 0L) {
+            report.ok("USB debugging", "Allowed PCs", "A PC allowed with \"Always allow from this computer\" stays allowed.")
+        } else {
+            report.warn("USB debugging", "Allowed PCs", "Android did not keep the setting: an allowed PC is forgotten after 7 days without a connection.")
         }
     }
 
@@ -373,7 +437,11 @@ class Enforcer(context: Context) {
     private fun takeSafeList(policy: Policy, state: KeeperState, report: Report) {
         if (policy.radios.bluetooth != BluetoothMode.SAFE_LIST || pairingBluetooth(policy, state)) return
         if (!BluetoothGuard.hasRadio(ctx) || !BluetoothGuard.canUse(ctx)) return
-        if (state.safeDevices != null && !state.safeListPending) return
+        if (state.safeDevices != null && !state.safeListPending) {
+            // A restart that had to wait for a call to end.
+            if (state.bluetoothRestartPending && BluetoothGuard.isOn(ctx)) restartBluetooth(state, report)
+            return
+        }
         if (!BluetoothGuard.isOn(ctx)) {
             // The list is read when Bluetooth comes on: switching it on starts another pass.
             return report.warn("Radios", "Bluetooth safe list", "Made once Bluetooth is on, from the devices paired then.")
@@ -382,6 +450,40 @@ class Enforcer(context: Context) {
         state.safeDevices = paired
         state.safeListPending = false
         report.ok("Radios", "Bluetooth safe list", paired.joinToString { it.name }.ifEmpty { "No devices paired" })
+        restartBluetooth(state, report)
+    }
+
+    /**
+     * Something that connected without pairing while the pairing window was open is not on the
+     * safe list (only paired devices are), and no new "connected" event would ever come to catch
+     * it. A restart drops every link; the paired devices on the list reconnect by themselves within
+     * seconds. During a call it waits for the call to end, so the call's audio is not cut off.
+     */
+    private fun restartBluetooth(state: KeeperState, report: Report) {
+        val mode = ctx.getSystemService(AudioManager::class.java)?.mode
+        if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_RINGTONE) {
+            state.bluetoothRestartPending = true
+            return report.warn("Radios", "Bluetooth restart", "Waits for the call to end, so its audio is not cut off.")
+        }
+        state.bluetoothRestartPending = false
+        if (!BluetoothGuard.switchOff(ctx) || !waitUntil { !BluetoothGuard.isOn(ctx) }) {
+            return report.warn("Radios", "Bluetooth restart", "Android did not switch Bluetooth off, so links made during pairing were not dropped.")
+        }
+        BluetoothGuard.switchOn(ctx)
+        if (waitUntil { BluetoothGuard.isOn(ctx) }) {
+            report.ok("Radios", "Bluetooth restarted", "Every link dropped; only devices on the safe list reconnect.")
+        } else {
+            report.warn("Radios", "Bluetooth restart", "Bluetooth did not come back on by itself. Admin can switch it on.")
+        }
+    }
+
+    /** Checks [done] every 200 ms for up to 8 seconds. Runs on Keeper's worker thread, never the screen's. */
+    private fun waitUntil(done: () -> Boolean): Boolean {
+        repeat(40) {
+            if (done()) return true
+            Thread.sleep(200)
+        }
+        return done()
     }
 
     private fun reportUsb(policy: Policy, state: KeeperState, report: Report) {
@@ -480,18 +582,23 @@ class Enforcer(context: Context) {
         for (key in (previously + managedRestrictions(policy)) - wanted) {
             runCatching { dpm.clearUserRestriction(admin, key) }
         }
+        // Every wanted name is tried, then checked against what Android actually enforces. One that
+        // is not active is a failure, unless it belongs to a newer Android version than this one.
+        val userManager = ctx.getSystemService(UserManager::class.java)
         var active = 0
-        val unsupported = mutableListOf<String>()
+        val newer = mutableListOf<String>()
+        val refused = mutableListOf<String>()
         for (key in wanted) {
-            try {
-                dpm.addUserRestriction(admin, key)
-                if (dpm.getUserRestrictions(admin).getBoolean(key, false)) active++ else unsupported += key
-            } catch (e: Exception) {
-                unsupported += key
+            runCatching { dpm.addUserRestriction(admin, key) }
+            when {
+                userManager.hasUserRestriction(key) -> active++
+                (RESTRICTION_MIN_SDK[key] ?: 0) > Build.VERSION.SDK_INT -> newer += key
+                else -> refused += key
             }
         }
         report.ok("Restrictions", "Active", "$active of ${wanted.size}")
-        unsupported.forEach { report.warn("Restrictions", it, "Not supported on Android ${Build.VERSION.RELEASE}") }
+        newer.forEach { report.warn("Restrictions", it, "Not on this Android version (${Build.VERSION.RELEASE})") }
+        refused.forEach { report.fail("Restrictions", it, "Android did not apply it") }
         if (policy.debugMode) report.warn("Restrictions", "Debug mode", "USB debugging and factory reset stay available while testing.")
         if (state.allowInstalls) report.warn("Restrictions", "Installs", "Allowed from Admin until ${time(state.openUntil(Window.INSTALLS))}.")
         if (debuggingOpen(policy, state)) {
@@ -532,6 +639,7 @@ class Enforcer(context: Context) {
 
     private fun sweepPackages(policy: Policy, apps: List<ResolvedApp>, report: Report) {
         val keep = keepSet(policy, apps)
+        LastPass.kept = keep
         val withIcon = activityPackages(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER))
         val homeScreens = activityPackages(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME))
         var hidden = 0
@@ -596,12 +704,11 @@ class Enforcer(context: Context) {
             allowed += app.support
         }
 
-        val taken = mutableListOf<Pair<String, String>>()
         for ((pkg, perms) in wanted) {
             val label = labels[pkg]?.joinToString(" + ") ?: pkg
             var granted = 0
-            var denied = 0
             val byHand = mutableListOf<String>()
+            val others = mutableListOf<String>()
             for (perm in requestedRuntimePermissions(pkg)) {
                 if (perm in perms) {
                     if (setGrant(pkg, perm, DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED)) {
@@ -610,10 +717,11 @@ class Enforcer(context: Context) {
                         setGrant(pkg, perm, DevicePolicyManager.PERMISSION_GRANT_STATE_DEFAULT)
                         byHand += perm.substringAfterLast('.')
                     }
-                } else if (deny(pkg, perm, taken)) {
-                    denied++
+                } else {
+                    others += perm
                 }
             }
+            val denied = denyAll(pkg, others)
             report.ok("Permissions", label, "$granted granted, $denied denied")
             if (byHand.isNotEmpty()) {
                 report.warn("Permissions", label, "Allow by hand once: " + byHand.joinToString())
@@ -626,26 +734,25 @@ class Enforcer(context: Context) {
         for (pkg in installedPackages()) {
             if (pkg == self || pkg in allowed || pkg in policy.sensorExceptions) continue
             if (runCatching { dpm.isApplicationHidden(admin, pkg) }.getOrDefault(false)) continue
-            for (perm in requestedRuntimePermissions(pkg)) {
-                if (perm !in policy.sensorPermissions) continue
-                if (deny(pkg, perm, taken)) blocked++
-            }
+            blocked += denyAll(pkg, requestedRuntimePermissions(pkg).filter { it in policy.sensorPermissions })
         }
-        PermissionLedger.recordAll(ctx, taken)
         report.ok("Permissions", "Everything else", "$blocked sensor permissions taken away")
     }
 
     /**
-     * Denies and locks a permission. If the app actually had it, the pair is remembered so
-     * Remove lockdown can give it back. Returns true when the state changed to denied.
+     * Denies and locks [perms] for [pkg]. The ones the app actually has are written to the ledger
+     * first, with commit, so Remove lockdown can give them back even if this pass stops halfway.
+     * Returns how many changed to denied.
      */
-    private fun deny(pkg: String, perm: String, taken: MutableList<Pair<String, String>>): Boolean {
-        val current = runCatching { dpm.getPermissionGrantState(admin, pkg, perm) }.getOrNull() ?: return false
-        if (current == DevicePolicyManager.PERMISSION_GRANT_STATE_DENIED) return false
-        val had = pm.checkPermission(perm, pkg) == PackageManager.PERMISSION_GRANTED
-        val ok = setGrant(pkg, perm, DevicePolicyManager.PERMISSION_GRANT_STATE_DENIED)
-        if (ok && had) taken += pkg to perm
-        return ok
+    private fun denyAll(pkg: String, perms: List<String>): Int {
+        val pending = perms.filter { perm ->
+            val current = runCatching { dpm.getPermissionGrantState(admin, pkg, perm) }.getOrNull()
+            current != null && current != DevicePolicyManager.PERMISSION_GRANT_STATE_DENIED
+        }
+        if (pending.isEmpty()) return 0
+        val had = pending.filter { pm.checkPermission(it, pkg) == PackageManager.PERMISSION_GRANTED }
+        PermissionLedger.recordAll(ctx, had.map { pkg to it })
+        return pending.count { setGrant(pkg, it, DevicePolicyManager.PERMISSION_GRANT_STATE_DENIED) }
     }
 
     private fun setGrant(pkg: String, perm: String, grant: Int): Boolean =
@@ -687,6 +794,10 @@ class Enforcer(context: Context) {
             "pairing Bluetooth".takeIf { pairingBluetooth(policy, state) },
         )
         val maintenance = settingsWindows.isNotEmpty()
+        // Android's "Allow USB debugging?" prompt for a new PC belongs to the system UI, which kiosk
+        // mode otherwise blocks. It may open while a PC matters: in debug mode (the adb escape hatch)
+        // and while Admin's USB debugging window is open.
+        val adbPrompt = (policy.debugMode || debuggingOpen(policy, state)) && isInstalled(SYSTEM_UI)
         val packages = LinkedHashSet<String>().apply {
             add(self)
             apps.forEach { app ->
@@ -695,6 +806,7 @@ class Enforcer(context: Context) {
             }
             addAll(policy.lockTaskExtras.filter { isInstalled(it) })
             if (maintenance) add("com.android.settings")
+            if (adbPrompt) add(SYSTEM_UI)
             if (joiningWifi(policy, state)) addAll(policy.maintenance.wifiJoinHelpers.filter { isInstalled(it) })
             if (usbTransferOpen(policy, state)) addAll(policy.maintenance.usbTransferHelpers.filter { isInstalled(it) })
         }
@@ -714,15 +826,24 @@ class Enforcer(context: Context) {
         )
         report.ok("Kiosk mode", "On", "${packages.size} packages may open")
         if (maintenance) report.warn("Kiosk mode", "Android Settings", "May open while " + settingsWindows.joinToString(" and ") + " is open from Admin.")
+        if (adbPrompt) {
+            report.ok(
+                "Kiosk mode", "USB debugging prompt",
+                "Android's \"Allow USB debugging?\" prompt for a new PC may appear " +
+                    if (policy.debugMode) "(debug mode)." else "until ${time(state.openUntil(Window.USB_DEBUGGING))}.",
+            )
+        }
     }
 
     // --------------------------------------------------------------- firewall
 
     private fun applyFirewall(policy: Policy, apps: List<ResolvedApp>, state: KeeperState, report: Report) {
-        val internet = apps.filter { it.rule.internet }.mapNotNull { it.pkg }.toMutableSet()
-        if (state.mapsOnline) {
-            apps.firstOrNull { it.rule.role == "maps" }?.pkg?.let { internet += it }
-        }
+        val internet = apps.filter { it.online }.mapNotNull { it.pkg }.toMutableSet()
+        // Google Maps is offline except while Admin's Maps switch is on. An offline-first map app
+        // (CoMaps, Organic Maps) is online anyway, and the switch changes nothing for it.
+        val maps = apps.firstOrNull { it.rule.role == "maps" }
+        val mapsWindow = state.mapsOnline && maps?.pkg != null && !maps.online
+        if (mapsWindow) maps?.pkg?.let { internet += it }
         // Cafe and hotel Wi-Fi often needs a sign-in page first; it may go online while joining.
         val signIn = if (joiningWifi(policy, state)) policy.maintenance.wifiJoinHelpers.filter { isInstalled(it) } else emptyList()
         internet += signIn
@@ -733,8 +854,22 @@ class Enforcer(context: Context) {
             "Firewall", "Always on, lockdown",
             if (internet.isEmpty()) "No app has internet" else "Internet only for: " + internet.joinToString(),
         )
-        if (state.mapsOnline) report.warn("Firewall", "Maps online", "Maps can download offline areas until ${time(state.openUntil(Window.MAPS_ONLINE))}.")
+        if (mapsWindow) report.warn("Firewall", "Maps online", "Maps can download offline areas until ${time(state.openUntil(Window.MAPS_ONLINE))}.")
+        if (maps?.online == true) report.ok("Firewall", "Maps", "Online only to download maps. It downloads the area you are in by itself on Wi-Fi.")
         if (signIn.isNotEmpty()) report.warn("Firewall", "Wi-Fi sign-in page", "May go online until ${time(state.openUntil(Window.JOIN_WIFI))}.")
+    }
+
+    // -------------------------------------------------------- background apps
+
+    /**
+     * The internet apps check and send in the background. Nobody can force-stop them or clear their
+     * data, and Android never puts them in its "restricted" standby bucket. Deep sleep (Doze) is
+     * separate: setup adds the Notifications app to Android's battery allowlist from the PC.
+     */
+    private fun applyBackgroundApps(apps: List<ResolvedApp>, report: Report) {
+        val online = apps.filter { it.online }.mapNotNull { it.pkg }.distinct()
+        dpm.setUserControlDisabledPackages(admin, online)
+        report.ok("Background apps", "Cannot be stopped", if (online.isEmpty()) "None" else online.joinToString())
     }
 
     // ------------------------------------------------------ lock screen, updates
@@ -824,6 +959,24 @@ class Enforcer(context: Context) {
             Settings.Global.WINDOW_ANIMATION_SCALE,
             Settings.Global.TRANSITION_ANIMATION_SCALE,
             Settings.Global.ANIMATOR_DURATION_SCALE,
+        )
+        const val SYSTEM_UI = "com.android.systemui"
+        // How long Android keeps a PC allowed for USB debugging after its last connection; 0 is forever.
+        const val ADB_ALLOWED_CONNECTION_TIME = "adb_allowed_connection_time"
+        const val ADB_DEFAULT_CONNECTION_TIME = 604_800_000L // 7 days, Android's default
+
+        // Restrictions newer than Android 13, by the API level that made them public. On an older
+        // Android a missing one is a warning; any other restriction that is not active is a failure.
+        val RESTRICTION_MIN_SDK = mapOf(
+            "no_add_clone_profile" to 34,
+            "no_grant_admin" to 34,
+            "disallow_config_default_apps" to 34,
+            "no_ultra_wideband_radio" to 34,
+            "no_cellular_2g" to 34,
+            "no_add_private_profile" to 35,
+            "no_assist_content" to 35,
+            "no_near_field_communication_radio" to 35,
+            "no_sim_globally" to 35,
         )
     }
 }

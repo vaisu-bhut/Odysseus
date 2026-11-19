@@ -10,8 +10,11 @@ import com.rajadi.lockdown.radios.BluetoothGuard
 import com.rajadi.lockdown.state.KeeperState
 
 /**
- * Testing commands from a connected PC. They work only while debugMode is true, and only from
- * adb: the manifest requires the sender to hold DUMP, which adb's shell has and apps cannot get.
+ * Testing commands from a connected PC. They work only while debugMode is true, which is for
+ * testing. The manifest requires the sender to hold DUMP: adb's shell has it, apps installed
+ * later cannot get it, but some privileged apps that came with the phone hold it too.
+ * The policy read here never throws (PolicyStore falls back), so the escape hatch still works
+ * when policy.json is broken.
  *
  * Escape hatch, in case the Admin PIN is forgotten:
  *   adb shell am broadcast -a com.rajadi.lockdown.action.REMOVE_LOCKDOWN -n com.rajadi.lockdown/.receivers.DebugRemoveReceiver
