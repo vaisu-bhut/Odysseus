@@ -23,7 +23,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src https: http://127.0.0.1:8790 http://localhost:8790; connect-src ipc: http://ipc.localhost https: http://127.0.0.1:8787 http://localhost:8787 http://127.0.0.1:8790 http://localhost:8790"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; media-src https://*.amazonaws.com http://127.0.0.1:8790 http://localhost:8790; connect-src ipc: http://ipc.localhost https://*.on.aws https://*.amazonaws.com http://127.0.0.1:8787 http://localhost:8787 http://127.0.0.1:8790 http://localhost:8790"
     }
   },
   "bundle": {
