@@ -3,6 +3,7 @@ package com.rajadi.lockdown.notes.ui
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.os.Bundle
 import android.text.format.DateFormat
 import android.text.format.DateUtils
@@ -138,7 +139,10 @@ private fun NotesApp() {
 
 @Composable
 private fun ListScreen(onOpen: (Note) -> Unit, onWrite: () -> Unit, onRecord: () -> Unit, onSettings: () -> Unit) {
+    val context = LocalContext.current
     val all by Notes.items.collectAsState()
+    val unsaved by Notes.unsaved.collectAsState()
+    val damaged by Notes.damaged.collectAsState()
     var query by rememberSaveable { mutableStateOf("") }
     val shown = remember(all, query) { NoteLogic.visible(all, query) }
     val anyNotes = all.any { !it.deleted }
@@ -171,6 +175,26 @@ private fun ListScreen(onOpen: (Note) -> Unit, onWrite: () -> Unit, onRecord: ()
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
                 )
+            }
+        }
+        // Trouble with the notes file on this phone comes first: it matters more than syncing.
+        if (unsaved) {
+            item(key = "full") {
+                Text(
+                    "Phone storage is full: the latest changes are not saved on the phone yet. Free some space.",
+                    color = NotesColors.fail, fontSize = 13.sp, modifier = Modifier.padding(bottom = 10.dp),
+                )
+            }
+        }
+        if (damaged) {
+            item(key = "damaged") {
+                Row(Modifier.padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "The notes file is damaged. Settings > Restore brings your synced notes back.",
+                        color = NotesColors.fail, fontSize = 13.sp, modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = { Notes.dismissDamaged(context) }) { Text("OK", maxLines = 1) }
+                }
             }
         }
         item(key = "sync") { SyncLine(all, onSettings) }
@@ -253,6 +277,7 @@ private fun EditScreen(id: String?, onDone: () -> Unit) {
     val noteId = rememberSaveable { id ?: Notes.newId() }
     val existing = remember(noteId) { Notes.get(context, noteId) }
     val all by Notes.items.collectAsState()
+    val unsaved by Notes.unsaved.collectAsState()
     val stored = all.firstOrNull { it.id == noteId && !it.deleted }
     var text by rememberSaveable { mutableStateOf(existing?.text ?: "") }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -311,6 +336,10 @@ private fun EditScreen(id: String?, onDone: () -> Unit) {
                 onNo = { confirmDelete = false },
             )
         }
+        // Kept in memory meanwhile, and saved by the next save that finds room.
+        if (unsaved) {
+            Text("Phone storage is full: this note is not saved on the phone yet. Free some space.", color = NotesColors.fail, fontSize = 13.sp)
+        }
         // The text box scrolls inside itself and shrinks above the keyboard.
         OutlinedTextField(
             value = text,
@@ -365,21 +394,37 @@ private fun RecordScreen(onDone: () -> Unit, onKeptInBackground: (String) -> Uni
     var elapsed by remember { mutableLongStateOf(0L) }
     var confirmDiscard by remember { mutableStateOf(false) }
 
-    fun stop() {
+    /** Stops and keeps what is long enough. [why]: Android stopped it (an error), said instead of "too short". */
+    fun stop(why: String? = null) {
         val length = recorder.stop()
         if (length == null || length < 700) {
-            message = "That was too short to keep. Try again."
+            // Nothing worth keeping, so no file is left behind either.
+            Notes.audioFile(context, id).delete()
+            message = why ?: "That was too short to keep. Try again."
             phase = READY
         } else {
             durationMs = length
             phase = DONE
+            if (why != null) message = "$why What was recorded is kept."
         }
     }
 
     fun start() {
         message = ""
-        if (recorder.start(Notes.audioFile(context, id), onLimit = { stop() })) {
+        val file = Notes.audioFile(context, id)
+        // A full phone would end the recording half-way, so it is refused before it starts.
+        if (!Recorder.hasRoom(file)) {
+            message = "The phone is almost full (under ${Recorder.MIN_FREE_BYTES / (1024 * 1024)} MB free). Free some space, then record."
+            return
+        }
+        val started = recorder.start(
+            file,
+            onLimit = { stop() },
+            onError = { if (phase == RECORDING) stop("The recording stopped: the phone could not carry on (storage full, or the microphone was needed elsewhere).") },
+        )
+        if (started) {
             phase = RECORDING
+            if (inCall(context)) message = "A call is on: the recording may stay silent until it ends."
         } else {
             message = "Could not use the microphone. Another app may be using it."
         }
@@ -387,8 +432,9 @@ private fun RecordScreen(onDone: () -> Unit, onKeptInBackground: (String) -> Uni
 
     fun keep(): Boolean {
         if (kept) return false
-        kept = true
         Notes.addVoice(context, id, durationMs, caption.trim())
+        // Only once the note exists: if adding it failed, the next way out tries again.
+        kept = true
         SyncWorker.enqueue(context)
         return true
     }
@@ -438,6 +484,9 @@ private fun RecordScreen(onDone: () -> Unit, onKeptInBackground: (String) -> Uni
                 if (length != null && length >= 700 && !kept) {
                     durationMs = length
                     keep()
+                } else if (!kept) {
+                    // Too short to keep: no file is left behind.
+                    Notes.audioFile(context, id).delete()
                 }
             }
         }
@@ -694,7 +743,8 @@ private fun SettingsScreen(onDone: () -> Unit) {
             message = problem
             return null
         }
-        Config.save(context, url, token)
+        // A different notes service has none of the notes yet: every note goes to it again.
+        if (Config.save(context, url, token)) Notes.forNewServer(context)
         Notes.clearErrors(context)
         SyncWorker.enqueue(context)
         return Config.load(context)
@@ -811,23 +861,39 @@ private fun restore(context: Context, config: NotesConfig): String {
             Notes.merge(context, page.notes)
             for (n in page.notes) {
                 if (n.deleted) continue
+                // What the phone has now: a note deleted here and not yet synced stays gone, recording too.
+                val local = Notes.get(context, n.id)?.takeIf { !it.deleted } ?: continue
                 notes++
                 val file = Notes.audioFile(context, n.id)
-                if (n.kind == NoteKind.VOICE && !file.exists() && !client.downloadAudio(n.id, file)) missing++
+                if (local.kind == NoteKind.VOICE && !file.exists()) {
+                    when {
+                        !client.downloadAudio(n.id, file) -> missing++
+                        // Deleted while it downloaded: no recording is left behind.
+                        Notes.get(context, n.id)?.deleted != false -> file.delete()
+                    }
+                }
             }
             if (!page.more) break
             after = page.cursor
         }
+        // The synced notes are back: the damaged-file notice has done its job.
+        Notes.dismissDamaged(context)
         when {
             notes == 0 -> "Nothing to restore: the notes service has no notes."
             missing > 0 -> "Restored $notes notes. $missing recordings could not be downloaded; try again later."
             else -> "Restored $notes notes."
         }
     } catch (e: IOException) {
-        "Could not reach the notes service. Try again with signal."
+        NotesClient.addressProblem(e) ?: "Could not reach the notes service. Try again with signal."
     } catch (e: Exception) {
         "The notes service sent something unexpected. Check the address and token."
     }
+}
+
+/** A phone or video call holds the microphone. Told by the audio mode, so no phone permission is needed. */
+private fun inCall(context: Context): Boolean {
+    val mode = context.getSystemService(AudioManager::class.java)?.mode
+    return mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION
 }
 
 private fun shortTime(context: Context, ms: Long): String =

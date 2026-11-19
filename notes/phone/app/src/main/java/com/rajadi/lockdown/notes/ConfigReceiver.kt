@@ -24,7 +24,8 @@ class ConfigReceiver : BroadcastReceiver() {
             resultData = "not saved: $problem"
             return
         }
-        Config.save(context, url, token)
+        // A different notes service has none of the notes yet: every note goes to it again.
+        if (Config.save(context, url, token)) Notes.forNewServer(context)
         Notes.clearErrors(context)
         SyncWorker.enqueue(context)
         resultData = "saved"

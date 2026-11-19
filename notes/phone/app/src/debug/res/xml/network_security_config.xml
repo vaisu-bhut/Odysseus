@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Debug builds may also reach the local notes test server on the PC (10.0.2.2 from the emulator). -->
+<!-- Debug builds may also reach the local notes test server on the PC (10.0.2.2 from the emulator).
+     Settings accepts http:// only for these same hosts (data/Config.kt), so keep the two lists alike. -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
     <domain-config cleartextTrafficPermitted="true">

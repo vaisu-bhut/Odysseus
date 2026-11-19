@@ -18,14 +18,35 @@ How it behaves:
 - **A recording is never lost by accident.** Back stops it and keeps it; Discard asks first; leaving
   the app (Home, the power button, a call) stops it and saves it as a note. The screen stays on
   while recording. Voice notes play, pause and carry on.
-- **Says why it is waiting.** "2 changes waiting to sync. Waiting for signal (last try 4:10 PM)".
-- **Nothing is lost.** Everything is saved on the phone first, then synced in order. No signal, a
-  timeout or a busy service means it waits and tries again (30 s, then longer each time),
-  including after a restart. A new change starts a fresh try at once.
+- **A recording cannot fill the phone.** It does not start with under 10 MB free, and stops by
+  itself at 10 minutes or 12 MB. If Android cannot carry on (storage full, the microphone taken)
+  it stops, keeps what was recorded and says so. During a call it warns that the recording may be
+  silent. A take too short to keep leaves no file behind.
+- **Says why it is waiting.** "2 changes waiting to sync. Waiting for signal (last try 4:10 PM)". A
+  name that cannot be found, a certificate that does not fit or blocked plain http:// says "Check
+  the address in Settings" instead. Debug builds accept http:// only for the test server on the PC
+  (10.0.2.2, 127.0.0.1, localhost), and Settings refuses a token with spaces or odd characters.
+- **Nothing is lost.** Everything is saved on the phone first, then synced in order. The notes file
+  is flushed to the disk and replaced in one step, so a power cut leaves the old notes or the new,
+  never half a file. A file that cannot be read is put aside, never written over, and the list says
+  so (Restore brings the synced notes back). A full phone keeps the change in memory, says "Phone
+  storage is full", and saves it with the next change.
+- **Retries.** No signal, a timeout or a busy service means it waits and tries again (30 s, then
+  longer each time), including after a restart. A note that has to wait (say, a recording that
+  will not upload) is skipped for that run, so the notes behind it still go; three in a row that
+  cannot reach the service end the run. A long backlog carries on in a new run at once. A new
+  change starts a fresh try at once and stops the run still going.
+- **Deleting** a note that was ever handed to the service, answered or not, deletes it there too,
+  recording included; one that never left the phone just goes.
 - **Versions:** each change gets a higher version number and the service keeps the highest, so
-  retries and late arrivals never undo an edit.
+  retries and late arrivals never undo an edit. If the service already has a newer version than
+  the one sent, the latest change wins: a newer edit on the phone goes above it and is sent again,
+  otherwise the phone takes the service's copy. A refusal stays with the version it was for, not
+  a newer edit.
+- **A new notes address** gets every note again, recordings included.
 - **Recordings** go straight to your private storage through a link that works for 15 minutes,
-  then the note follows.
+  then the note follows. When storage refuses the link three times in a row, or the service has
+  the note as deleted, the note shows as refused, with Retry.
 - **No Google services:** plain HTTPS, so it works through Keeper's firewall.
 
 ## Build and test
@@ -35,7 +56,10 @@ gradlew.bat testDebugUnitTest assembleDebug
 ```
 
 The APK is `app/build/outputs/apk/debug/app-debug.apk`. Unit tests cover titles and previews,
-search, the order notes sync in, durations, and restore never overwriting a change not yet sent.
+search, the order notes sync in (and skipping one that has to wait), durations, restore never
+overwriting a change not yet sent, which deletes must reach the service, refusals kept to their
+version, two notes with one id, a new address, a newer copy on the service, and which addresses and
+tokens Settings accepts.
 
 For the real phone use `gradlew.bat assembleRelease` (`app/build/outputs/apk/release/app-release.apk`):
 optimized by R8 and several times faster on screen. It is signed with this PC's key, like the debug
