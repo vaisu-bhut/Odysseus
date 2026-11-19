@@ -36,4 +36,7 @@ Gmail (one or several accounts) and Slack are built. Still planned: Teams, Teleg
 See [docs/messages-from-everywhere.md](docs/messages-from-everywhere.md).
 
 Before locking the real phone, read [docs/s23-fe-risks-and-security.md](docs/s23-fe-risks-and-security.md):
-what can break, how to undo it, and every way into the phone.
+what can break, how to undo it, every way into the phone, and keeping calls and texts working.
+
+What AWS costs for all of it: [docs/aws-cost.md](docs/aws-cost.md) ($0 a month, plus a few cents
+for voice recordings after the first year).

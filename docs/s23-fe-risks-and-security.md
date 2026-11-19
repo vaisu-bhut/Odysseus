@@ -6,8 +6,9 @@ Written 16 Nov 2026, after the second round of testing. Short version:
   the phone back to exactly how it was, apps and permissions included.
 - **The real risk is in the preparation**, not in Keeper: signing out of accounts, deleting Secure
   Folder, and hiding WhatsApp, banking and 2FA apps. Plan those before you start.
-- **Calls and texts** use the allowed Phone and Messages apps. They are tested on emulators only
-  so far; test them on the S23 FE with debug mode still on.
+- **Calls and texts** use the allowed Phone and Messages apps over the cell network, which Keeper
+  never blocks. A real bug that stopped calling out and opening texts was found and fixed on
+  17 Nov (section 8). Test them on the S23 FE with debug mode still on.
 
 ## 1. What Keeper changes, and how each part is undone
 
@@ -23,12 +24,19 @@ How to get out, easiest first:
 1. **Admin > Remove lockdown** (needs the Admin PIN; only while `debugMode` is true).
 2. **Forgot the PIN** (debug mode only): from the PC,
    `adb shell am broadcast -a com.rajadi.lockdown.action.REMOVE_LOCKDOWN -n com.rajadi.lockdown/.receivers.DebugRemoveReceiver`.
-   USB debugging stays on in debug mode for exactly this.
+   USB debugging stays on in debug mode for exactly this. Allow the PC once with **Always allow
+   from this computer**: Keeper keeps it allowed (Android would forget it after 7 days without a
+   connection), and in debug mode Android's "Allow USB debugging?" prompt can also appear for a new
+   PC. Apps installed later cannot send this command; a few privileged apps that came with the phone
+   could, which is one more reason debug mode is for testing only.
 3. **Last resort:** a factory reset from the recovery menu (power + volume keys). This erases the
    phone, so it only matters once debug mode is off and the PIN is lost. Back up first (below).
 
 Keeper's start-up code is written so it cannot crash: a crash there would also take down the home
-screen and the adb escape hatch, which live in the same app.
+screen and the adb escape hatch, which live in the same app. That includes a mistake in
+`policy.json`: the build checks the file and stops on one, and if a broken file still reaches the
+phone, Keeper keeps using the last good policy (or a built-in Phone, Messages, Contacts and Clock
+policy), the report shows a FAIL, and Remove lockdown and the adb command keep working.
 
 ## 2. The real blast radius: preparing the phone
 
@@ -53,7 +61,7 @@ What being locked means for your accounts:
   resending as SMS.
 - **Visual voicemail** needs the internet. Calling voicemail still works.
 - **Picture and group texts (MMS)** and **Wi-Fi calling** are untested. Test both on the S23 FE
-  while debug mode is on.
+  while debug mode is on (section 8 has the list).
 - **Factory reset protection** needs a Google account on the phone. Signing in to Google again
   after Keeper is device owner (README step 6) brings it back. Without it, a thief who wipes the
   phone can set it up as new.
@@ -113,14 +121,14 @@ mail (some university addresses) is not Gmail and would need its own connector.
 
 ## 5. Security: is there any other way in?
 
-The two internet apps are the only way online. Every other way into the phone, and its state:
+The internet apps are the only way online. Every other way into the phone, and its state:
 
 | Way in | State on the locked phone |
 |---|---|
-| **Internet** | Only Notifications and Notes get through the firewall. Every other app, Google Play services included, has none, on any network |
+| **Internet** | Only Notifications, Notes and Maps get through the firewall. Maps (Organic Maps) uses it only to download maps: there is nothing to scroll, no account and no ads. Every other app, Google Play services included, has none, on any network |
 | **Wi-Fi** | On, for saved networks only. Adding, changing or forgetting a network needs Admin > **Join a Wi-Fi network** (PIN, closes by itself after 10 min) |
 | **Bluetooth** | On, for the **safe list** only: the devices paired during Admin > **Pair a Bluetooth device** (PIN, 10 min). Pairing, file sharing and Bluetooth settings are locked. If anything else connects or pairs, Bluetooth switches off at once and Admin shows which device it was, until you turn it back on there (tested with one emulator trying to pair with the other). Android gives apps no way to drop just one device, so the whole radio goes off |
-| **USB cable** | Charging and USB-C headphones only. File transfer to a PC and USB drives need Admin > **USB file transfer** (PIN, 15 min). USB debugging is off once debug mode is off (Admin can open it for 30 min to update Keeper) |
+| **USB cable** | Charging and USB-C headphones only. File transfer to a PC and USB drives need Admin > **USB file transfer** (PIN, 15 min). USB debugging is off once debug mode is off (Admin can open it for 30 min to update Keeper; the PC allowed during setup stays allowed, and a new PC can be allowed while it is open) |
 | **NFC** | On (your choice), but payment apps are hidden and nothing that could open a tag's link is installed |
 | **New apps** | Installs blocked; Admin > Allow app installs (PIN, 15 min) |
 | **Android Settings** | Cannot open, except inside the PIN windows that need it (Wi-Fi, Bluetooth, USB) |
@@ -130,7 +138,9 @@ The two internet apps are the only way online. Every other way into the phone, a
 | **Lock screen** | Widgets and shortcuts off |
 
 Every Admin switch now closes by itself, on the minute (an exact alarm), and also the moment the
-home screen shows after its time is up. Nothing can be left open by mistake.
+home screen shows after its time is up. A restart closes them all, and so does a clock set back to
+before a switch was turned on. Nothing can be left open by mistake. The phone cannot be locked
+before the Admin PIN exists, so nobody else can claim Admin on a freshly locked phone.
 
 **What you still need to do yourself:**
 - Set a screen lock (PIN or password) on the phone. Keeper does not force one.
@@ -188,3 +198,57 @@ From my own testing and two independent reviews (messaging code, then Keeper):
 | Keeper | The safe list was taken before pairing was locked again | Locks first, list last |
 | Keeper | Each pass briefly lifted the Wi-Fi and Bluetooth locks | Touched only to switch a radio on |
 | Keeper | The check script let Maps online and unknown paired devices pass | Checked |
+
+## 8. Calls and texts: will they keep working?
+
+Added 17 Nov 2026.
+
+**Why they are safe by design.** A call or a text goes over the cell network through the phone's
+own telephony service. Keeper never hides that service (it is on the keep list), never takes its
+permissions, and its firewall only covers apps' internet traffic, not calls and SMS. Emergency
+calls always go through, even from the lock screen.
+
+**The bug that was there, now fixed.** Keeper gave each allowed app only the permissions on its
+list and locked the rest away. Google's Phone, Messages and Contacts apps refuse to work unless
+they have every phone, SMS and contacts permission:
+
+| App | What happened | Now |
+|---|---|---|
+| Phone | Calls came in, but the dialpad was hidden behind "Set Phone as default", so no calling out | Dials out |
+| Messages | Texts arrived and notified, but opening Messages showed "You're almost done" instead of the chats | Opens, sends |
+| Contacts | Closed itself at once | Opens |
+
+Phone, Messages and Contacts now get every phone, SMS, call log and contacts permission; Phone also
+gets Bluetooth for car kits and headsets. None of them gets the camera or location. The check
+script (`keeper\tools\verify-lockdown.ps1`, now 54 checks) fails if any of these is ever missing.
+
+**Tested on the locked Android 16 emulator after the fix:**
+
+- A text in (notification over the home screen) and a text out.
+- A call in while using the phone (Answer and Decline over the home screen) and with the screen
+  off (the phone wakes to the full call screen); answered, talked, hung up, back to the home screen.
+- A call out from the dialpad.
+- Every app on the home screen opens and stays open.
+
+**Not testable on an emulator.** Try each on the F22, then the S23 FE, with debug mode on:
+
+| Test | If it fails |
+|---|---|
+| Call in (screen on and off), call out, hang up | Admin > Remove lockdown, then report it |
+| Text in and out | Same |
+| A picture text and a group text (MMS: they use mobile data) | The fix is to give Messages internet in policy.json |
+| Voicemail (hold 1) | Visual voicemail needs the internet and is gone; calling voicemail works |
+| A call on a Bluetooth headset or in the car | Same as the first row |
+| Wi-Fi calling: airplane mode on, Wi-Fi on, call someone | Turn Wi-Fi calling off; calls then use the cell network only |
+| Emergency: open the emergency dialer from the lock screen (do not place a call) | Same as the first row |
+
+**Before you lock** (the settings below are locked afterwards):
+
+1. **Turn off RCS chats** in Messages > Settings. RCS needs the internet, which Messages does not
+   get, and turning it off needs the internet too. With RCS off, everyone's messages reach you as
+   plain SMS. If this number was ever on an iPhone, turn off iMessage for it as well.
+2. **Set Wi-Fi calling and VoLTE** the way you want them. Mobile network settings are locked.
+3. **Check the default Phone and Messages apps** are the ones you want. Default apps are locked.
+4. Create the Admin PIN (Keeper asks for it before it locks), lock with debug mode on, run through
+   the table above, and run the check script.
+5. Anything wrong: Admin > Remove lockdown puts every app and permission back in one tap.
