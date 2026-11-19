@@ -1,8 +1,9 @@
 """Where voice recordings are kept: a private S3 bucket in AWS, a folder when testing on a PC.
 
-Recordings never pass through the function. The phone gets a link that lets it upload one file
-for 15 minutes; the PC gets a link that lets it play one file for 10 minutes. Nothing else can
-read or write the bucket: it is private, encrypted, and blocks public access.
+Recordings never pass through the function. The phone gets a link that lets it upload one file,
+of exactly the size it asked for, for 15 minutes; the PC gets a link that lets it play one file
+for 10 minutes. Nothing else can read or write the bucket: it is private, encrypted, and blocks
+public access.
 """
 
 from __future__ import annotations
@@ -29,9 +30,11 @@ class S3Blobs:
         # Regional, signature v4 links work in every region.
         self.s3 = boto3.client("s3", config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}))
 
-    def upload_url(self, key: str, content_type: str, base: str = "") -> str:  # noqa: ARG002
+    def upload_url(self, key: str, content_type: str, size: int, base: str = "") -> str:  # noqa: ARG002
+        # Content-Length is one of the signed headers, so S3 refuses an upload of any other size.
         return self.s3.generate_presigned_url(
-            "put_object", Params={"Bucket": self.bucket, "Key": key, "ContentType": content_type},
+            "put_object", Params={"Bucket": self.bucket, "Key": key, "ContentType": content_type,
+                                  "ContentLength": size},
             ExpiresIn=self.UPLOAD_SECONDS)
 
     def download_url(self, key: str, base: str = "") -> str:  # noqa: ARG002
@@ -66,24 +69,28 @@ class LocalBlobs:
 
     # links
 
-    def _sign(self, method: str, key: str, expires: int) -> str:
-        return hmac.new(self.secret, f"{method} {key} {expires}".encode(), hashlib.sha256).hexdigest()
+    def _sign(self, method: str, key: str, expires: int, size: int | None = None) -> str:
+        message = f"{method} {key} {expires}" if size is None else f"{method} {key} {expires} {size}"
+        return hmac.new(self.secret, message.encode(), hashlib.sha256).hexdigest()
 
-    def _link(self, method: str, key: str, base: str, seconds: int) -> str:
+    def _link(self, method: str, key: str, base: str, seconds: int, size: int | None = None) -> str:
         expires = int(self.clock()) + seconds
-        return f"{base}/blob/{quote(key)}?expires={expires}&sig={self._sign(method, key, expires)}"
+        return f"{base}/blob/{quote(key)}?expires={expires}&sig={self._sign(method, key, expires, size)}"
 
-    def upload_url(self, key: str, content_type: str, base: str = "") -> str:  # noqa: ARG002
-        return self._link("PUT", key, base, self.UPLOAD_SECONDS)
+    def upload_url(self, key: str, content_type: str, size: int, base: str = "") -> str:  # noqa: ARG002
+        # Like the S3 link: signed for exactly this many bytes.
+        return self._link("PUT", key, base, self.UPLOAD_SECONDS, size)
 
     def download_url(self, key: str, base: str = "") -> str:
         return self._link("GET", key, base, self.DOWNLOAD_SECONDS)
 
-    def allows(self, method: str, key: str, expires: str, sig: str) -> bool:
-        """For local_server.py: is this a valid, unexpired link for this file and method?"""
+    def allows(self, method: str, key: str, expires: str, sig: str, size: int | None = None) -> bool:
+        """For local_server.py: is this a valid, unexpired link for this file and method? For an
+        upload, size is the request's Content-Length: like S3, any other length than the one the
+        link was signed for is refused."""
         if not KEY_RE.match(key) or not expires.isdigit() or int(expires) < self.clock():
             return False
-        return hmac.compare_digest(self._sign(method, key, int(expires)), sig)
+        return hmac.compare_digest(self._sign(method, key, int(expires), size), sig)
 
     # files
 

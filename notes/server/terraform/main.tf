@@ -1,7 +1,8 @@
 # The notes service in AWS: one Lambda function with a public URL (every route but /health checks
-# the bearer token), one DynamoDB table with a change index, and one private S3 bucket for the
-# voice recordings. At personal volume all of it stays inside AWS's free tiers, except S3 storage
-# after the first year (about $0.02 per GB a month: years of voice notes cost cents).
+# the bearer token), one DynamoDB table with a change index, one private S3 bucket for the voice
+# recordings, and a request-flood alarm that emails you. At personal volume all of it stays inside
+# AWS's free tiers, except S3 storage after the first year (about $0.02 per GB a month: years of
+# voice notes cost cents).
 
 terraform {
   required_version = ">= 1.6"
@@ -234,4 +235,44 @@ resource "aws_lambda_permission" "invoke_via_url" {
   function_name            = aws_lambda_function.api.function_name
   principal                = "*"
   invoked_via_function_url = true
+}
+
+# ------------------------------------------------------------------ flood alarm
+
+# Alarm emails go through this topic. After the first apply AWS sends a "Subscription
+# Confirmation" email: click its link once, or alarm emails never arrive. (Not encrypted with
+# the AWS managed key on purpose: CloudWatch alarms cannot publish to a topic that uses it.)
+resource "aws_sns_topic" "alerts" {
+  name = "${var.name}-alerts"
+}
+
+resource "aws_sns_topic_subscription" "alerts_email" {
+  topic_arn = aws_sns_topic.alerts.arn
+  protocol  = "email"
+  endpoint  = var.alert_email
+}
+
+# A flood of requests to the public URL: a bot, or a client stuck in a loop. Normal use is about
+# 60 requests an hour around the clock (Calm Inbox checks every minute), plus one for each text
+# note and two for each voice note (its upload link, then the note) and one for each recording
+# played. 600 in an hour is ten times that, so the phone catching up on 100 queued voice notes
+# stays under it, while a flood is flagged within the hour. A restore onto a new phone, or a first
+# export to a folder, that fetches hundreds of recordings at once can pass it: that one email is
+# expected.
+#
+# No reserved concurrency to cap the function: a new account may run only 10 functions at once
+# in total, and AWS always keeps 10 of those unreserved, so any reservation is refused.
+resource "aws_cloudwatch_metric_alarm" "flood" {
+  alarm_name          = "${var.name}-request-flood"
+  alarm_description   = "Over 600 requests in an hour to the notes service's public URL. Normal use is about 60."
+  namespace           = "AWS/Lambda"
+  metric_name         = "Invocations"
+  dimensions          = { FunctionName = aws_lambda_function.api.function_name }
+  statistic           = "Sum"
+  period              = 3600
+  evaluation_periods  = 1
+  threshold           = 600
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching" # an hour without requests is fine
+  alarm_actions       = [aws_sns_topic.alerts.arn]
 }

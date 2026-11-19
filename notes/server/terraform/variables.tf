@@ -21,3 +21,13 @@ variable "cors_origins" {
   type        = list(string)
   default     = ["http://tauri.localhost", "tauri://localhost"]
 }
+
+variable "alert_email" {
+  description = "Required. Your email, for the request-flood alarm. Set it in terraform.tfvars: alert_email = \"you@example.com\". After the first apply, confirm the subscription email AWS sends."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.alert_email))
+    error_message = "alert_email must be an email address, for example you@example.com."
+  }
+}

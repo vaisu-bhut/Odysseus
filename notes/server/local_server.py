@@ -54,19 +54,15 @@ def dev_tokens() -> dict:
     return tokens
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8790)
-    args = parser.parse_args()
+def _content_length(headers) -> int:
+    try:
+        return int(headers.get("content-length") or 0)
+    except ValueError:
+        return -1
 
-    plain = dev_tokens()
-    tokens = {
-        hashlib.sha256(plain[name].encode()).hexdigest(): {"device": name, "scopes": scopes}
-        for name, scopes in SCOPES.items()
-    }
-    blobs = LocalBlobs(os.path.join(LOCAL, "audio-store"), plain["blob-secret"])
-    app = App(FileStore(os.path.join(LOCAL, "notes.json")), blobs, tokens)
+
+def make_server(host: str, port: int, app: App, blobs: LocalBlobs) -> ThreadingHTTPServer:
+    """The API and the recording links on one address. The tests use it too."""
 
     class Handler(BaseHTTPRequestHandler):
         def _cors(self):
@@ -91,13 +87,18 @@ def main() -> None:
             query = {k: v[-1] for k, v in parse_qs(parts.query).items()}
             if self.command == "OPTIONS":
                 return self._send(204, b"")
-            if not blobs.allows(self.command, key, query.get("expires", ""), query.get("sig", "")):
+            # An upload link is signed for one exact length, as in S3: any other length is refused.
+            length = _content_length(self.headers) if self.command == "PUT" else None
+            if not blobs.allows(self.command, key, query.get("expires", ""), query.get("sig", ""), length):
                 return self._send(403, b'{"error": "Link expired or not valid."}')
             if self.command == "PUT":
-                length = int(self.headers.get("content-length") or 0)
                 if length <= 0 or length > MAX_UPLOAD:
                     return self._send(400, b'{"error": "Empty or too large."}')
-                blobs.write(key, self.rfile.read(length))
+                data = self.rfile.read(length)
+                if len(data) != length:
+                    # The phone lost its connection part-way: keep nothing, so it uploads again.
+                    return self._send(400, b'{"error": "The upload stopped part-way."}')
+                blobs.write(key, data)
                 return self._send(200, b"")
             data = blobs.read(key)
             if data is None:
@@ -126,7 +127,23 @@ def main() -> None:
             sys.stdout.write("%s  %s\n" % (self.log_date_time_string(), fmt % a))
             sys.stdout.flush()
 
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8790)
+    args = parser.parse_args()
+
+    plain = dev_tokens()
+    tokens = {
+        hashlib.sha256(plain[name].encode()).hexdigest(): {"device": name, "scopes": scopes}
+        for name, scopes in SCOPES.items()
+    }
+    blobs = LocalBlobs(os.path.join(LOCAL, "audio-store"), plain["blob-secret"])
+    app = App(FileStore(os.path.join(LOCAL, "notes.json")), blobs, tokens)
+    server = make_server(args.host, args.port, app, blobs)
     print(f"Notes API on http://{args.host}:{args.port}  (emulator: http://10.0.2.2:{args.port}, PC: http://127.0.0.1:{args.port})")
     print(f"Tokens are in {os.path.join(LOCAL, 'dev-tokens.json')}")
     sys.stdout.flush()

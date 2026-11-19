@@ -119,6 +119,10 @@ class App:
         existing = self.store.get(note_id)
         if existing and existing.get("version", 0) >= version:
             # A repeat, or an older version arriving late: the server already has as new or newer.
+            if existing.get("deleted"):
+                # The phone sends its tombstone again when an upload finished after the delete, so
+                # the late recording goes now. Deleting a recording that is not there is harmless.
+                self.blobs.delete(audio_key(note_id))
             return _response(200, {"note": _public(existing)})
         if existing and existing.get("kind") != kind:
             return _error(400, "A note cannot change from text to voice or back.")
@@ -159,8 +163,9 @@ class App:
         if deleted:
             item["expiresAt"] = now_ms // 1000 + TOMBSTONE_DAYS * 86400
         stored, written = self.store.put_if_newer(item)
-        if written and deleted:
-            # The recording goes with the note.
+        if stored.get("deleted"):
+            # The recording goes with the note. Decided by what is stored, not by this write: a
+            # retried write that had already landed reports "not written".
             self.blobs.delete(audio_key(note_id))
         return _response(201 if written and not existing else 200, {"note": _public(stored)})
 
@@ -178,10 +183,12 @@ class App:
         if existing and existing.get("deleted"):
             return _error(409, "That note was deleted.")
         key = audio_key(note_id)
+        size = body["size"]
         return _response(200, {
             "key": key,
-            "uploadUrl": self.blobs.upload_url(key, AUDIO_TYPE, _base_url(event)),
-            "headers": {"Content-Type": AUDIO_TYPE},
+            # Signed for exactly this many bytes: storage refuses an upload of any other length.
+            "uploadUrl": self.blobs.upload_url(key, AUDIO_TYPE, size, _base_url(event)),
+            "headers": {"Content-Type": AUDIO_TYPE, "Content-Length": str(size)},
             "expiresIn": self.blobs.UPLOAD_SECONDS,
         })
 

@@ -66,8 +66,13 @@ def _parts(condition):
 
 
 class FakeTable:
+    """Set lose_next_reply to make the next write land while the caller is told its version check
+    failed: what botocore reports when the reply to a write was lost and its retry found the write
+    already there."""
+
     def __init__(self):
         self.items: dict[str, dict] = {}
+        self.lose_next_reply = False
 
     def get_item(self, Key, ConsistentRead=False):
         found = self.items.get(Key["pk"])
@@ -83,6 +88,9 @@ class FakeTable:
         # Like the real table: numbers come back as Decimal.
         self.items[Item["pk"]] = {k: (Decimal(v) if isinstance(v, int) and not isinstance(v, bool) else v)
                                   for k, v in Item.items()}
+        if self.lose_next_reply:
+            self.lose_next_reply = False
+            raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "PutItem")
         return {}
 
     def query(self, IndexName, KeyConditionExpression, Limit, ScanIndexForward=True):
