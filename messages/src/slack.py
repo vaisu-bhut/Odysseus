@@ -10,6 +10,7 @@ import hmac
 import html
 import re
 import time
+import urllib.parse
 
 import net
 
@@ -30,19 +31,21 @@ TEMPORARY_ERRORS = {"ratelimited", "service_unavailable", "fatal_error", "intern
 def verify(signing_secret: str, headers: dict, body: str, now: float | None = None) -> bool:
     """Slack signs every request; anything unsigned, wrongly signed or older than 5 minutes is refused."""
     headers = {k.lower(): v for k, v in headers.items()}
-    timestamp = headers.get("x-slack-request-timestamp", "")
-    signature = headers.get("x-slack-signature", "")
-    if not timestamp.isdigit() or not signature.startswith("v0="):
+    timestamp = str(headers.get("x-slack-request-timestamp", ""))
+    signature = str(headers.get("x-slack-signature", ""))
+    # Slack sends plain ASCII here. Anything else would make the checks below raise, a failed
+    # Lambda run for anyone who sends it.
+    if not (timestamp.isascii() and timestamp.isdigit()) or not signature.isascii() or not signature.startswith("v0="):
         return False
     if abs((now or time.time()) - int(timestamp)) > MAX_AGE_SECONDS:
         return False
-    expected = "v0=" + hmac.new(signing_secret.encode(), f"v0:{timestamp}:{body}".encode(), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature)
+    return hmac.compare_digest(sign(signing_secret, body, int(timestamp)), signature)
 
 
 def sign(signing_secret: str, body: str, timestamp: int) -> str:
     """Used by tests and the local simulator to make requests the way Slack does."""
-    return "v0=" + hmac.new(signing_secret.encode(), f"v0:{timestamp}:{body}".encode(), hashlib.sha256).hexdigest()
+    message = f"v0:{timestamp}:{body}".encode("utf-8", "replace")
+    return "v0=" + hmac.new(signing_secret.encode(), message, hashlib.sha256).hexdigest()
 
 
 def keep(event: dict) -> bool:
@@ -101,6 +104,21 @@ def readable(text: str, name_of, channel_of=None) -> str:
     return html.unescape(text).strip()
 
 
+def same_text(posted: str, text: str) -> bool:
+    """Slack keeps a post with its markup (&amp;, <https://...>): compare the plain words."""
+    def plain(value):
+        return " ".join(readable(value, lambda user_id: user_id).split())
+
+    return plain(posted) == plain(text)
+
+
+def _seconds(ts) -> float:
+    try:
+        return float(ts)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 class SlackApi:
     def __init__(self, user_token: str):
         self.headers = {"Authorization": f"Bearer {user_token}"}
@@ -127,7 +145,11 @@ class SlackApi:
             return user_id
         user = reply.get("user", {})
         profile = user.get("profile", {})
-        return profile.get("display_name") or profile.get("real_name") or user.get("real_name") or user.get("name") or user_id
+        # A name of only spaces is no name: the inbox would refuse the message.
+        for name in (profile.get("display_name"), profile.get("real_name"), user.get("real_name"), user.get("name")):
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+        return user_id
 
     def channel_name(self, channel_id: str) -> str:
         try:
@@ -137,6 +159,24 @@ class SlackApi:
         if isinstance(reply, dict) and reply.get("ok"):
             return reply.get("channel", {}).get("name") or channel_id
         return channel_id
+
+    def find_post(self, me: str, channel: str, text: str, thread_ts: str | None = None, since: float = 0.0) -> bool:
+        """Whether you posted this text there since `since` (Unix seconds). An earlier try whose
+        answer was lost may have gone through. Raises HttpError when Slack cannot say right now."""
+        query = {"channel": channel, "oldest": f"{since:.6f}", "limit": "100"}
+        if thread_ts:
+            query["ts"] = thread_ts
+        method = "conversations.replies" if thread_ts else "conversations.history"
+        reply = net.request("GET", f"{API}{method}?{urllib.parse.urlencode(query)}", headers=self.headers, timeout=8)
+        if not isinstance(reply, dict):
+            raise net.HttpError(0, reply, "Unexpected reply from Slack")
+        if not reply.get("ok"):
+            error = str(reply.get("error", "unknown_error"))
+            if error in TEMPORARY_ERRORS:
+                raise net.HttpError(503, reply, "Slack could not look: " + error)
+            return False  # not allowed to look there: posting beats never answering
+        return any(m.get("user") == me and _seconds(m.get("ts")) >= since and same_text(m.get("text", ""), text)
+                   for m in reply.get("messages") or [] if isinstance(m, dict))
 
     def post(self, channel: str, text: str, thread_ts: str | None = None) -> tuple[bool, str, bool]:
         """Returns (ok, error, temporary)."""

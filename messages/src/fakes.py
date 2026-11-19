@@ -20,6 +20,7 @@ class FakeSlackApi:
         self.names = names or {}
         self.me = me
         self.sent: list[dict] = []
+        self.posts: list[dict] = []  # what the conversations hold: who posted what, when
         self.sent_path = sent_path
         self.names_path = names_path  # re-read on every lookup, so the simulator can add people
 
@@ -44,9 +45,14 @@ class FakeSlackApi:
         if channel == "BUSY":
             return False, "ratelimited", True
         self.sent.append({"channel": channel, "text": text, "thread_ts": thread_ts})
+        self.posts.append({"channel": channel, "thread_ts": thread_ts, "text": text, "user": self.me, "ts": time.time()})
         if self.sent_path:
             _append(self.sent_path, {"platform": "slack", "channel": channel, "thread_ts": thread_ts, "text": text})
         return True, "", False
+
+    def find_post(self, me: str, channel: str, text: str, thread_ts: str | None = None, since: float = 0.0) -> bool:
+        return any(p["channel"] == channel and p["thread_ts"] == thread_ts and p["user"] == me
+                   and p["ts"] >= since and p["text"] == text for p in self.posts)
 
 
 class FakeGmailApi:
@@ -97,6 +103,31 @@ class FakeGmailApi:
             self._reload()
             return {"emailAddress": self.box["address"], "historyId": str(self.box["historyId"])}
 
+    def send_as(self) -> list[str]:
+        """The address and any aliases, as Gmail's "send mail as" list (box["aliases"])."""
+        with self.lock:
+            self._reload()
+            return [self.box["address"], *self.box.get("aliases", [])]
+
+    def inbox_since(self, after_seconds: int) -> list[str]:
+        with self.lock:
+            self._reload()
+            return [m["id"] for m in self.box["messages"]
+                    if "INBOX" in m["labelIds"] and not m.get("deleted") and int(m["internalDate"]) // 1000 > after_seconds]
+
+    def find_message(self, message_id: str):
+        """Like a search for rfc822msgid: received and sent mail with this Message-ID."""
+        with self.lock:
+            self._reload()
+            for m in self.box["messages"]:
+                headers = {h["name"].lower(): h["value"] for h in m["payload"]["headers"]}
+                if headers.get("message-id") == message_id and not m.get("deleted"):
+                    return {"id": m["id"], "threadId": m["threadId"]}
+            for n, sent in enumerate(self.box["sent"]):
+                if sent.get("messageId") == message_id:
+                    return {"id": f"sent{n}", "threadId": sent.get("threadId", "")}
+            return None
+
     def new_message_ids(self, start_history_id: str):
         with self.lock:
             self._reload()
@@ -130,6 +161,7 @@ class FakeGmailApi:
             "subject": email["Subject"],
             "inReplyTo": email["In-Reply-To"],
             "references": email["References"],
+            "messageId": email["Message-ID"],
             "text": email.get_content().strip(),
         }
         with self.lock:

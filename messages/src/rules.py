@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 NOW, LATER, DROP = "now", "later", "drop"
+_BRACKETED = re.compile(r"<([^<>]*@[^<>]*)>")
 
 
 def load_rules(path: str | None = None) -> dict:
@@ -18,22 +20,43 @@ def load_rules(path: str | None = None) -> dict:
         return json.load(f)
 
 
-def _matches(names: list[str], who: str) -> bool:
-    who = who.lower()
-    return any(n and n.lower() in who for n in names)
+def _matches(entries: list[str], name: str, address: str) -> bool:
+    name, address = name.lower(), address.lower()
+    for entry in entries:
+        entry = (entry or "").strip().lower()
+        if not entry:
+            continue
+        if "@" not in entry:
+            if entry in name or entry in address:  # a part of a name is enough
+                return True
+            continue
+        # An address is checked against the real address only, never the display name, which
+        # anyone can set: a whole address, a domain ("@company.com") or a start ("noreply@").
+        bracketed = _BRACKETED.search(entry)
+        entry = bracketed.group(1).strip() if bracketed else entry
+        if entry.startswith("@"):
+            hit = address.endswith(entry)
+        elif entry.endswith("@"):
+            hit = address.startswith(entry)
+        else:
+            hit = address == entry
+        if hit:
+            return True
+    return False
 
 
 def classify(rules: dict, platform: str, who: str, text: str, kind: str, labels: list[str] | None = None,
-             bulk: bool = False) -> str:
+             bulk: bool = False, address: str = "") -> str:
     """
-    who    sender name and address, e.g. "Priya Shah <priya@example.com>"
-    kind   slack: "dm", "group", "mention", "thread", "broadcast"; gmail: "mail"
-    labels gmail label ids (categories)
-    bulk   gmail: has an unsubscribe link or a bulk/list header
+    who      the sender's name as shown (Slack name, or the mail's display name)
+    address  gmail: the sender's real address
+    kind     slack: "dm", "group", "mention", "thread", "broadcast"; gmail: "mail"
+    labels   gmail label ids (categories)
+    bulk     gmail: has an unsubscribe link or a bulk/list header
     """
-    if _matches(rules.get("muted", []), who):
+    if _matches(rules.get("muted", []), who, address):
         return DROP
-    if _matches(rules.get("people", []), who):
+    if _matches(rules.get("people", []), who, address):
         return NOW
 
     if platform == "slack":

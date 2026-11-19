@@ -1,5 +1,5 @@
 {
-  "_about": "Decides what reaches the calm phone. now = notify right away, later = wait for the digest, drop = never sent to the phone. Names and addresses match case-insensitively, and a part of a name is enough ('priya' matches 'Priya Shah').",
+  "_about": "Decides what reaches the calm phone. now = notify right away, later = wait for the digest, drop = never sent to the phone. Names and addresses match case-insensitively, and a part of a name is enough ('priya' matches 'Priya Shah'). An entry with @ is checked against the sender's real address only, never the display name (anyone can set that): a whole address ('boss@company.com'), a domain ('@company.com') or a start ('noreply@').",
 
   "_people": "People who always come through right away, from any platform.",
   "people": [],

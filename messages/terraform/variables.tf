@@ -20,3 +20,14 @@ variable "every_minutes" {
   type        = number
   default     = 2
 }
+
+variable "alert_email" {
+  description = "Where the alarms are mailed (too many calls, failed runs, calls turned away). AWS asks you to confirm it once."
+  type        = string
+}
+
+variable "max_invocations_per_hour" {
+  description = "Calls in an hour above which you get a mail. Normal use is the schedule (30 an hour) plus one per Slack message; see the alarm in main.tf."
+  type        = number
+  default     = 1000
+}

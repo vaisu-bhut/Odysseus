@@ -30,7 +30,7 @@ locals {
 
 resource "aws_dynamodb_table" "state" {
   name           = "${var.name}-state"
-  billing_mode   = "PROVISIONED" # covered by the always-free 25 units, together with the inbox table's 5
+  billing_mode   = "PROVISIONED" # covered by the always-free 25 units, with the index below and the inbox table's 5
   read_capacity  = 5
   write_capacity = 5
   hash_key       = "k"
@@ -38,6 +38,27 @@ resource "aws_dynamodb_table" "state" {
   attribute {
     name = "k"
     type = "S"
+  }
+
+  # Messages waiting for the inbox are one item each, listed in order by this index (q: which
+  # list, s: "<sentAt>|<id>"). Only waiting items have q, so the index holds nothing else.
+  attribute {
+    name = "q"
+    type = "S"
+  }
+
+  attribute {
+    name = "s"
+    type = "S"
+  }
+
+  global_secondary_index {
+    name            = "queue"
+    hash_key        = "q"
+    range_key       = "s"
+    projection_type = "KEYS_ONLY" # each message is then read from the table itself, consistently
+    read_capacity   = 2
+    write_capacity  = 2
   }
 
   ttl {
@@ -79,15 +100,25 @@ resource "aws_iam_role_policy" "fn" {
     Version = "2012-10-17"
     Statement = [
       {
-        # UpdateItem and DeleteItem: the queue of messages waiting for the inbox.
+        # UpdateItem: moving the old single list of waiting messages over, once.
         Effect   = "Allow"
         Action   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"]
         Resource = aws_dynamodb_table.state.arn
       },
       {
+        # The messages waiting for the inbox, oldest first.
         Effect   = "Allow"
-        Action   = ["ssm:GetParametersByPath"]
-        Resource = "arn:aws:ssm:${var.region}:${data.aws_caller_identity.me.account_id}:parameter${trimsuffix(local.ssm_prefix, "/")}"
+        Action   = ["dynamodb:Query"]
+        Resource = "${aws_dynamodb_table.state.arn}/index/queue"
+      },
+      {
+        # The folder in both forms (the code asks for "/<name>/"), and the secrets in it.
+        Effect = "Allow"
+        Action = ["ssm:GetParametersByPath"]
+        Resource = [
+          "arn:aws:ssm:${var.region}:${data.aws_caller_identity.me.account_id}:parameter/${var.name}",
+          "arn:aws:ssm:${var.region}:${data.aws_caller_identity.me.account_id}:parameter/${var.name}/*",
+        ]
       },
       {
         # Reading SecureString values encrypted with the account's default SSM key.
@@ -136,7 +167,10 @@ resource "aws_lambda_function_event_invoke_config" "fn" {
 
 # ------------------------------------------------------------------ Slack's way in
 
-# Public URL; every Slack request is checked against the Slack signing secret.
+# Public URL; every Slack request is checked against the Slack signing secret, and anything else
+# is turned away at once. A cap on runs at the same time (reserved concurrency) would also cap
+# what a flood of calls costs, but a new account has 10 concurrent executions in all and AWS
+# keeps 10 unreserved, so none can be reserved. The alarms at the end report a flood instead.
 resource "aws_lambda_function_url" "fn" {
   function_name      = aws_lambda_function.fn.function_name
   authorization_type = "NONE"
@@ -202,4 +236,70 @@ resource "aws_scheduler_schedule" "tick" {
       maximum_retry_attempts = 0 # the next tick is only minutes away
     }
   }
+}
+
+# ------------------------------------------------------------------ alarms (by email)
+
+# AWS sends a confirmation mail first; the alarms reach you once its link is clicked.
+resource "aws_sns_topic" "alerts" {
+  name = "${var.name}-alerts"
+}
+
+resource "aws_sns_topic_subscription" "alerts_email" {
+  topic_arn = aws_sns_topic.alerts.arn
+  protocol  = "email"
+  endpoint  = var.alert_email
+}
+
+# Calls in an hour: the schedule makes 60 / every_minutes of them (30 at every 2 minutes) and
+# Slack one per message in your DMs and channels, plus a retry now and then: a few hundred in a
+# busy hour. More than max_invocations_per_hour (1,000 unless changed) means something else is
+# calling the public URL. Even 1,000 every hour of a month (about 730,000) stays in the free
+# million requests, so the mail comes before any cost does.
+resource "aws_cloudwatch_metric_alarm" "invocations" {
+  alarm_name          = "${var.name}-invocations"
+  alarm_description   = "More calls in an hour than normal use makes: something else may be calling the public URL."
+  namespace           = "AWS/Lambda"
+  metric_name         = "Invocations"
+  dimensions          = { FunctionName = aws_lambda_function.fn.function_name }
+  statistic           = "Sum"
+  period              = 3600
+  evaluation_periods  = 1
+  threshold           = var.max_invocations_per_hour
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+
+# A run that failed outright: a crash, or cut off at the 60 second limit. Ordinary errors (Gmail
+# or the inbox down) are logged by the run itself and do not count here.
+resource "aws_cloudwatch_metric_alarm" "errors" {
+  alarm_name          = "${var.name}-errors"
+  alarm_description   = "The messages function failed outright. Its log group shows why."
+  namespace           = "AWS/Lambda"
+  metric_name         = "Errors"
+  dimensions          = { FunctionName = aws_lambda_function.fn.function_name }
+  statistic           = "Sum"
+  period              = 3600
+  evaluation_periods  = 1
+  threshold           = 0
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+
+# Calls Lambda turned away: more runs at once than the account allows (10 on a new account).
+resource "aws_cloudwatch_metric_alarm" "throttles" {
+  alarm_name          = "${var.name}-throttles"
+  alarm_description   = "Lambda turned calls away: more at once than the account allows. Slack retries, but a flood can crowd out the schedule."
+  namespace           = "AWS/Lambda"
+  metric_name         = "Throttles"
+  dimensions          = { FunctionName = aws_lambda_function.fn.function_name }
+  statistic           = "Sum"
+  period              = 3600
+  evaluation_periods  = 1
+  threshold           = 0
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
 }
