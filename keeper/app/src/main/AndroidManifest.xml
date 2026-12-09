@@ -20,6 +20,18 @@
     <uses-permission
         android:name="android.permission.WRITE_SECURE_SETTINGS"
         tools:ignore="ProtectedPermissions" />
+    <!-- Internet breaks. Usage access tells Keeper which app is on screen; a device owner cannot
+         give it to itself, so it is given once from the PC: adb shell appops set com.rajadi.lockdown GET_USAGE_STATS allow -->
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
+    <!-- Breaks never cut a call: Keeper checks whether one is ringing or going on. Runtime
+         permissions; Keeper grants them to itself as device owner. -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <!-- The quiet notice that says which app is on a break and when it ends. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Removing a blocked app installed from Play Store. A device owner uninstalls without asking. -->
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
     <!-- Needed to see every installed package so anything not on the list can be hidden. -->
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
@@ -95,6 +107,12 @@
             </intent-filter>
         </receiver>
 
+        <!-- How uninstalling a blocked app went; hides it if Android did not remove it. Not exported:
+             only the package installer, through Keeper's own pending intent, reaches it. -->
+        <receiver
+            android:name=".receivers.UninstallResultReceiver"
+            android:exported="false" />
+
         <!-- Testing commands (debug mode only; debug mode is for testing). The sender must hold DUMP:
              adb's shell has it, and so do some privileged apps that came with the phone. -->
         <receiver
@@ -107,7 +125,8 @@
             </intent-filter>
         </receiver>
 
-        <!-- Firewall: an always-on VPN that drops every packet. Only the internet apps are routed around it. -->
+        <!-- Firewall: an always-on VPN that drops every packet. Only the internet apps are routed around it.
+             It also runs internet breaks, by putting the app on a break back inside it. -->
         <service
             android:name=".firewall.FirewallVpnService"
             android:exported="false"

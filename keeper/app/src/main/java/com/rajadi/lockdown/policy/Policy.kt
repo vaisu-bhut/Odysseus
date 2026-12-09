@@ -90,6 +90,75 @@ data class Maintenance(
     fun minutesFor(window: String, default: Int): Int = minutes[window]?.takeIf { it in 1..24 * 60 } ?: default
 }
 
+/**
+ * Apps you add yourself ("userApps" in policy.json). With [playStore] on, Play Store stays open and
+ * anything from it installs, except what the [Blocklist] names; installing from anywhere else stays
+ * locked. Your apps show on the home screen, reach the internet (with [Breaks]) and ask for
+ * permissions the normal way. [preinstalled]: apps that came with the phone but count as yours
+ * (Gmail, Meet). [onlineSystemParts]: system parts with no screen of their own that always reach
+ * the internet: Google sign-in, Play Store downloads, and the push messages every app's
+ * notifications arrive by. They never get breaks.
+ */
+data class UserApps(
+    val playStore: Boolean,
+    val preinstalled: Set<String>,
+    val onlineSystemParts: Set<String>,
+)
+
+/**
+ * What may never be on the phone ("blocked" in policy.json). [packages]: exact package names, or a
+ * family ending in ".*" (com.instagram.* catches Instagram, Instagram Lite and Threads).
+ * [games]: every app that says it is a game. [onlyBrowser]: the one browser allowed; any other app
+ * that opens every web link is a browser and is blocked. [sites]: blocked inside that browser.
+ */
+data class Blocklist(
+    val packages: List<String>,
+    val games: Boolean,
+    val onlyBrowser: String?,
+    val sites: List<String>,
+) {
+    /**
+     * Why [pkg] may not be on the phone, or null when it may. [isGame]: Android lists it as a game.
+     * [opensAnyWebLink]: it opens links to any website, which only browsers do.
+     */
+    fun reason(pkg: String, isGame: Boolean, opensAnyWebLink: Boolean): String? = when {
+        packages.any { matches(it, pkg) } -> "on the blocklist"
+        games && isGame -> "a game"
+        onlyBrowser != null && opensAnyWebLink && pkg != onlyBrowser -> "a browser"
+        else -> null
+    }
+
+    companion object {
+        val NONE = Blocklist(emptyList(), games = false, onlyBrowser = null, sites = emptyList())
+
+        /** "com.instagram.*" matches com.instagram and everything under it; anything else must match exactly. */
+        fun matches(pattern: String, pkg: String): Boolean =
+            if (pattern.endsWith(".*")) {
+                val family = pattern.dropLast(2)
+                pkg == family || pkg.startsWith("$family.")
+            } else {
+                pkg == pattern
+            }
+    }
+}
+
+/**
+ * Internet breaks ("breaks" in policy.json). After [useMinutes] of using one of your apps without a
+ * pause, it gets a [breakMinutes] break: while it is on screen it cannot reach the internet. It stays
+ * online in the background, so calls and messages still come in. The count starts over once the app
+ * has been away [resetAfterMinutes]. A call (any app, or the phone) ends every break and pauses the count.
+ */
+data class Breaks(
+    val enabled: Boolean,
+    val useMinutes: Int,
+    val breakMinutes: Int,
+    val resetAfterMinutes: Int,
+) {
+    companion object {
+        val OFF = Breaks(enabled = false, useMinutes = 25, breakMinutes = 5, resetAfterMinutes = 5)
+    }
+}
+
 data class Policy(
     val version: Int,
     val debugMode: Boolean,
@@ -108,6 +177,9 @@ data class Policy(
     val restrictions: List<String>,
     val restrictionsOutsideDebug: List<String>,
     val maintenance: Maintenance,
+    val userApps: UserApps = UserApps(playStore = false, preinstalled = emptySet(), onlineSystemParts = emptySet()),
+    val blocked: Blocklist = Blocklist.NONE,
+    val breaks: Breaks = Breaks.OFF,
 )
 
 object PolicyParser {
@@ -173,7 +245,37 @@ object PolicyParser {
             sensorExceptions = root.strings("sensorExceptions").toSet(),
             restrictions = root.strings("restrictions"),
             restrictionsOutsideDebug = root.strings("restrictionsOutsideDebug"),
+            userApps = (root.optJSONObject("userApps") ?: JSONObject()).let { u ->
+                UserApps(
+                    playStore = u.optBoolean("playStore", false),
+                    preinstalled = u.strings("preinstalled").toSet(),
+                    onlineSystemParts = u.strings("onlineSystemParts").toSet(),
+                )
+            },
+            blocked = (root.optJSONObject("blocked") ?: JSONObject()).let { b ->
+                Blocklist(
+                    packages = b.strings("packages"),
+                    games = b.optBoolean("games", false),
+                    onlyBrowser = b.optString("onlyBrowser", "").ifBlank { null },
+                    sites = b.strings("sites"),
+                )
+            },
+            breaks = root.optJSONObject("breaks")?.let { b ->
+                Breaks(
+                    enabled = b.optBoolean("enabled", true),
+                    useMinutes = b.minutes("useMinutes", 25),
+                    breakMinutes = b.minutes("breakMinutes", 5),
+                    resetAfterMinutes = b.minutes("resetAfterMinutes", 5),
+                )
+            } ?: Breaks.OFF,
         )
+    }
+
+    /** A whole number of minutes from 1 to 24 hours. */
+    private fun JSONObject.minutes(key: String, default: Int): Int {
+        val value = optInt(key, default)
+        if (value !in 1..24 * 60) throw IllegalArgumentException("breaks.$key must be 1 to 1440 minutes, not $value")
+        return value
     }
 
     private fun JSONObject.strings(key: String): List<String> {

@@ -1,12 +1,12 @@
 {
-  "_about": "Keeper policy. Default deny: any app not listed under apps is hidden, has no internet, and loses camera, microphone, location and other sensors. Each app role lists package names in order of preference: Samsung first, then Google and plain Android names so the same policy works on the emulator.",
+  "_about": "Keeper policy. Apps that came with the phone: default deny, so any not listed under apps (or userApps.preinstalled) is hidden, has no internet, and loses camera, microphone, location and other sensors. Apps you install from Play Store: allowed unless blocked, online with internet breaks, normal permission prompts. Each app role lists package names in order of preference: Samsung first, then Google and plain Android names so the same policy works on the emulator.",
   "version": 1,
 
   "_debugMode": "true while testing: USB debugging stays on, factory reset stays possible, and Admin shows Remove lockdown. Set false for the real phone.",
   "debugMode": true,
 
-  "_lockTask": "Kiosk mode. Only the apps below (and Keeper) can open at all. Quick settings stay disabled.",
-  "lockTask": true,
+  "_lockTask": "Kiosk mode. true = only the apps below (and Keeper) can open at all, quick settings disabled. false (with Play Store open) = apps open normally; Keeper stays the home screen.",
+  "lockTask": false,
   "grayscaleIcons": true,
 
   "_animations": "false = Android's animations are off for the whole phone: every screen opens and closes at once, in every app. Needs one command from the PC during setup (see the README).",
@@ -39,6 +39,127 @@
     },
     "wifiJoinHelpers": ["com.google.android.captiveportallogin", "com.android.captiveportallogin"],
     "usbTransferHelpers": ["com.samsung.android.MtpApplication"]
+  },
+
+  "_userApps": "Apps you add yourself. playStore true = Play Store stays open and anything from it installs, except what blocked names; installing from anywhere else stays locked. Your apps show on the home screen, reach the internet with breaks, and ask for camera, microphone and other permissions the normal way. preinstalled = apps that came with the phone but count as yours. onlineSystemParts = system parts with no screen that always reach the internet: Google sign-in and push messages (Play services), Google account sync, Play Store downloads. They never get breaks.",
+  "userApps": {
+    "playStore": true,
+    "preinstalled": [
+      "com.google.android.gm",
+      "com.google.android.apps.tachyon",
+      "com.google.android.apps.meetings",
+      "com.linkedin.android"
+    ],
+    "onlineSystemParts": [
+      "com.google.android.gms",
+      "com.google.android.gsf",
+      "com.android.providers.downloads"
+    ]
+  },
+
+  "_blocked": "Never on the phone, whatever happens. An app installed from Play Store that matches is removed within a second; one that came with the phone is hidden. packages: exact names, or a family ending in .* (com.instagram.* also catches Instagram Lite and Threads). games: every app that tells Android it is a game. onlyBrowser: the one browser allowed; any other app that opens links to every website is a browser and is blocked. sites: blocked inside that browser (Keeper sets them as the browser's own managed policy; check brave://policy on the phone).",
+  "blocked": {
+    "packages": [
+      "com.instagram.*",
+      "com.facebook.*",
+      "com.twitter.android",
+      "com.twitter.android.lite",
+      "com.snapchat.android",
+      "com.reddit.frontpage",
+      "com.pinterest",
+      "com.pinterest.twa",
+      "com.tumblr",
+      "xyz.blueskyweb.app",
+      "org.joinmastodon.android",
+      "com.bereal.ft",
+      "com.bd.nproject",
+      "com.quora.android",
+      "com.zhiliaoapp.musically",
+      "com.zhiliaoapp.musically.go",
+      "com.ss.android.ugc.*",
+      "com.google.android.youtube",
+      "com.google.android.apps.youtube.kids",
+      "com.google.android.apps.youtube.music",
+      "com.google.android.apps.youtube.creator",
+      "app.revanced.android.youtube",
+      "app.rvx.android.youtube",
+      "com.vanced.android.youtube",
+      "org.schabi.newpipe",
+      "com.github.libretube",
+      "video.like",
+      "co.triller.droid",
+      "tv.twitch.android.app",
+      "com.kick.mobile",
+      "com.rumble.battles",
+      "com.dailymotion.dailymotion",
+      "com.ninegag.android.app",
+      "com.imgur.mobile",
+      "mobi.ifunny",
+      "com.google.android.googlequicksearchbox",
+      "com.google.android.apps.magazines",
+      "flipboard.app",
+      "jp.gocro.smartnews.android",
+      "com.nis.app",
+      "com.discord",
+      "org.telegram.*",
+      "org.thunderdog.challegram",
+      "com.netflix.mediaclient",
+      "com.amazon.avod.thirdpartyclient",
+      "com.disney.disneyplus",
+      "com.hulu.plus",
+      "com.wbd.stream",
+      "com.hbo.hbonow",
+      "com.peacocktv.peacockandroid",
+      "com.cbs.app",
+      "com.crunchyroll.crunchyroid",
+      "com.tinder",
+      "com.bumble.app",
+      "co.hinge.app",
+      "com.okcupid.okcupid",
+      "com.android.chrome",
+      "com.chrome.beta",
+      "com.chrome.dev",
+      "com.chrome.canary",
+      "com.sec.android.app.sbrowser",
+      "com.sec.android.app.sbrowser.beta",
+      "org.mozilla.*",
+      "com.microsoft.emmx",
+      "com.opera.*",
+      "com.duckduckgo.mobile.android",
+      "com.vivaldi.browser",
+      "com.kiwibrowser.browser",
+      "com.brave.browser_beta",
+      "com.brave.browser_nightly",
+      "com.ecosia.android",
+      "mark.via.gp",
+      "com.UCMobile.intl",
+      "com.uc.browser.en",
+      "com.yandex.browser",
+      "org.torproject.torbrowser",
+      "com.mi.globalbrowser",
+      "com.sec.android.app.samsungapps"
+    ],
+    "games": true,
+    "onlyBrowser": "com.brave.browser",
+    "sites": [
+      "instagram.com", "facebook.com", "fb.com", "fb.watch", "messenger.com", "threads.net", "threads.com",
+      "x.com", "twitter.com", "snapchat.com", "reddit.com", "redd.it", "pinterest.com", "pin.it", "tumblr.com",
+      "bsky.app", "bereal.com", "lemon8-app.com", "quora.com",
+      "tiktok.com", "youtube.com", "youtu.be", "youtube-nocookie.com", "likee.video", "triller.co",
+      "twitch.tv", "kick.com", "rumble.com", "dailymotion.com",
+      "9gag.com", "imgur.com", "ifunny.co", "news.google.com", "flipboard.com", "smartnews.com", "inshorts.com",
+      "discord.com", "discord.gg", "telegram.org", "t.me",
+      "netflix.com", "primevideo.com", "disneyplus.com", "hulu.com", "max.com", "peacocktv.com", "paramountplus.com",
+      "crunchyroll.com", "tinder.com", "bumble.com", "hinge.co", "okcupid.com"
+    ]
+  },
+
+  "_breaks": "Internet breaks for your apps. After useMinutes of using one app without a pause, it gets a breakMinutes break: while it is on screen it cannot reach the internet. In the background it stays online, so calls and messages still come in. The count starts over once the app has been away resetAfterMinutes. A call in any app (WhatsApp, Teams, Slack, Zoom, Meet, the phone) ends every break and pauses the count. Needs usage access, given once from the PC (see the README).",
+  "breaks": {
+    "enabled": true,
+    "useMinutes": 25,
+    "breakMinutes": 5,
+    "resetAfterMinutes": 5
   },
 
   "apps": [
@@ -171,6 +292,14 @@
       ]
     },
     {
+      "role": "store",
+      "label": "Play Store",
+      "packages": ["com.android.vending"],
+      "_internet": "Play Store installs anything you pick, except what blocked names (removed within a second of installing). It gets no breaks.",
+      "internet": true,
+      "permissions": ["android.permission.POST_NOTIFICATIONS"]
+    },
+    {
       "role": "notify",
       "label": "Notifications",
       "packages": ["com.rajadi.lockdown.notify"],
@@ -243,7 +372,6 @@
     "com.samsung.android.scloud",
     "com.samsung.android.game.gamehome",
     "com.samsung.android.game.gametools",
-    "com.android.vending",
     "com.sec.android.app.samsungapps",
     "com.sec.android.app.sbrowser",
     "com.android.chrome",
@@ -251,8 +379,7 @@
     "com.google.android.apps.photos",
     "com.google.android.youtube",
     "com.google.android.apps.youtube.music",
-    "com.spotify.music",
-    "com.google.android.gm"
+    "com.spotify.music"
   ],
 
   "_lockTaskExtras": "System screens that may appear in kiosk mode: permission prompts, the in-call screen and emergency dialer, the 'open with' chooser, file and ringtone pickers, emergency alerts, Samsung SOS. The photo picker (a photo grid) is left out on purpose.",
@@ -308,15 +435,13 @@
     "com.android.bluetooth"
   ],
 
-  "_restrictions": "Android user restrictions. Wi-Fi, Bluetooth, NFC, install and location restrictions are added by Keeper from the radios block and the Admin switches. A name from a newer Android version than the phone's is a warning (Keeper and the check script keep a short list of those); any other name that is not in force afterwards, a typo included, is a failure in the report.",
+  "_restrictions": "Android user restrictions. Accounts (Google sign-in) and uninstalling are allowed, so you can sign in and Play Store can remove apps you no longer want. Wi-Fi, Bluetooth, NFC, install and location restrictions are added by Keeper from the radios block and the Admin switches. A name from a newer Android version than the phone's is a warning (Keeper and the check script keep a short list of those); any other name that is not in force afterwards, a typo included, is a failure in the report.",
   "restrictions": [
-    "no_uninstall_apps",
     "no_control_apps",
     "no_add_user",
     "no_add_managed_profile",
     "no_add_clone_profile",
     "no_add_private_profile",
-    "no_modify_accounts",
     "no_config_vpn",
     "disallow_config_private_dns",
     "no_config_date_time",

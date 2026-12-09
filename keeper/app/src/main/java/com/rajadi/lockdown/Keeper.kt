@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** Runs policy work off the main thread, one pass at a time. */
 object Keeper {
     private val worker = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "keeper-policy") }
+    private val guard = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "keeper-guard") }
     private val main = Handler(Looper.getMainLooper())
     private val backgroundQueued = AtomicBoolean(false)
     private val listeners = mutableSetOf<() -> Unit>()
@@ -36,6 +37,17 @@ object Keeper {
             val report = applyNow(app, reason)
             if (onDone != null) main.post { onDone(report) }
             notifyChanged()
+        }
+    }
+
+    /**
+     * Checks a package the moment it is installed or updated, on its own thread so it never waits
+     * behind a full pass: a blocked app is paused and removed within a second.
+     */
+    fun guardAsync(context: Context, pkg: String) {
+        val app = context.applicationContext
+        guard.execute {
+            if (KeeperState(app).locked) runCatching { Enforcer(app).guard(PolicyStore.get(app), pkg) }
         }
     }
 

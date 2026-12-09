@@ -33,6 +33,8 @@ class KeeperApp : Application() {
                 object : BroadcastReceiver() {
                     override fun onReceive(context: Context, intent: Intent) {
                         val pkg = intent.data?.schemeSpecificPart ?: "unknown"
+                        // A new or updated app on the blocklist is removed straight away, before the full pass.
+                        if (intent.action != Intent.ACTION_PACKAGE_CHANGED) Keeper.guardAsync(context, pkg)
                         if (intent.action == Intent.ACTION_PACKAGE_CHANGED && !runCatching { changeNeedsPass(pkg, intent) }.getOrDefault(false)) return
                         Keeper.applyAsync(context, "package change: $pkg")
                     }

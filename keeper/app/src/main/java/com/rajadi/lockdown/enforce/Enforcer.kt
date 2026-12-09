@@ -1,6 +1,7 @@
 package com.rajadi.lockdown.enforce
 
 import android.Manifest
+import android.app.PendingIntent
 import android.app.admin.DevicePolicyManager
 import android.app.admin.SystemUpdatePolicy
 import android.content.ComponentName
@@ -12,13 +13,16 @@ import android.content.pm.PackageManager
 import android.content.pm.PermissionInfo
 import android.location.LocationManager
 import android.media.AudioManager
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Bundle
 import android.os.UserManager
 import android.provider.Settings
 import android.provider.Telephony
 import android.telecom.TelecomManager
 import com.rajadi.lockdown.admin.KeeperAdminReceiver
+import com.rajadi.lockdown.breaks.Breaks
 import com.rajadi.lockdown.firewall.FirewallConfig
 import com.rajadi.lockdown.firewall.FirewallVpnService
 import com.rajadi.lockdown.policy.AppRule
@@ -27,6 +31,7 @@ import com.rajadi.lockdown.policy.Policy
 import com.rajadi.lockdown.policy.PolicyStore
 import com.rajadi.lockdown.policy.WifiMode
 import com.rajadi.lockdown.radios.BluetoothGuard
+import com.rajadi.lockdown.receivers.UninstallResultReceiver
 import com.rajadi.lockdown.state.KeeperState
 import com.rajadi.lockdown.state.PermissionLedger
 import com.rajadi.lockdown.state.Window
@@ -51,8 +56,10 @@ object LastPass {
 }
 
 /**
- * Applies the policy through Android's device owner APIs. The rule is default deny:
- * anything not named in the policy is hidden, gets no internet, and gets no sensors.
+ * Applies the policy through Android's device owner APIs. Apps that came with the phone are
+ * default deny: anything not named in the policy is hidden, gets no internet, and gets no sensors.
+ * Apps installed from Play Store (when it is open) are allowed unless the blocklist names them:
+ * they stay, reach the internet with breaks, and ask for permissions the normal way.
  * Every step reports what worked, so testing on each phone shows exactly what that
  * Android version supports.
  */
@@ -119,6 +126,7 @@ class Enforcer(context: Context) {
         // built-in fallback), and says so as a failure.
         PolicyStore.problem?.let { report.fail("Policy", "policy.json", it) }
         val apps = resolve(policy)
+        val yours = userApps(policy, apps)
         apps.forEach { app ->
             when {
                 app.pkg == null -> report.warn("Apps", app.rule.label, "Not found: " + app.rule.packages.joinToString())
@@ -129,6 +137,9 @@ class Enforcer(context: Context) {
                         (app.sharedWith?.let { " (same app as $it)" } ?: ""),
                 )
             }
+        }
+        if (policy.userApps.playStore || yours.isNotEmpty()) {
+            report.ok("Apps", "Your apps", if (yours.isEmpty()) "None yet. Play Store is open." else yours.sorted().joinToString())
         }
         step(report, "Animations") { applyAnimations(policy, report) }
         step(report, "USB debugging") { applyAdbAuthorization(report) }
@@ -142,11 +153,13 @@ class Enforcer(context: Context) {
         // Kiosk mode and firewall right after the restrictions: when a maintenance window closes,
         // Android Settings and any extra internet access end within a second, not after the slow steps.
         step(report, "Kiosk mode") { applyLockTask(policy, state, apps, report) }
-        step(report, "Firewall") { applyFirewall(policy, apps, state, report) }
+        step(report, "Firewall") { applyFirewall(policy, apps, yours, state, report) }
         step(report, "Background apps") { applyBackgroundApps(apps, report) }
         step(report, "USB") { reportUsb(policy, state, report) }
-        step(report, "Packages") { sweepPackages(policy, apps, report) }
-        step(report, "Permissions") { applyPermissions(policy, state, apps, report) }
+        step(report, "Packages") { sweepPackages(policy, apps, yours, report) }
+        step(report, "Browser") { applyBrowser(policy, report) }
+        step(report, "Permissions") { applyPermissions(policy, state, apps, yours, report) }
+        step(report, "Breaks") { applyBreaks(policy, yours, report) }
         step(report, "Keyboards and accessibility") { applyInputAndAccessibility(report) }
         step(report, "Home screen") { applyHome(report) }
         step(report, "Lock screen") { applyKeyguard(report) }
@@ -168,14 +181,24 @@ class Enforcer(context: Context) {
             dpm.setLockTaskFeatures(admin, DevicePolicyManager.LOCK_TASK_FEATURE_NONE)
             report.ok("Kiosk mode", "Off")
         }
+        step(report, "Browser") {
+            policy.blocked.onlyBrowser?.takeIf { isInstalled(it) }?.let { dpm.setApplicationRestrictions(admin, it, Bundle()) }
+            report.ok("Browser", "Blocked sites cleared")
+        }
         step(report, "Firewall") {
             dpm.setAlwaysOnVpnPackage(admin, null, false)
+            Breaks.clear(ctx)
             FirewallConfig.save(ctx, emptySet())
             ctx.stopService(Intent(ctx, FirewallVpnService::class.java))
             report.ok("Firewall", "Off")
         }
         step(report, "Background apps") {
             dpm.setUserControlDisabledPackages(admin, emptyList())
+            for (pkg in addedPackages()) {
+                if (runCatching { dpm.isUninstallBlocked(admin, pkg) }.getOrDefault(false)) {
+                    runCatching { dpm.setUninstallBlocked(admin, pkg, false) }
+                }
+            }
             report.ok("Background apps", "Normal")
         }
         step(report, "Restrictions") {
@@ -553,7 +576,9 @@ class Enforcer(context: Context) {
             BluetoothMode.ALLOWED -> Unit
         }
         if (!policy.radios.nfc) wanted += NFC_KEYS
-        if (!state.allowInstalls) wanted += INSTALL_KEYS
+        // Play Store open: only installing from anywhere else is locked. Admin's installs window
+        // lifts that too, for Keeper's own apps (Notifications, Notes) installed from the PC.
+        if (!state.allowInstalls) wanted += if (policy.userApps.playStore) UNKNOWN_SOURCE_KEYS else INSTALL_KEYS
         if (!usbTransferOpen(policy, state)) {
             if (!policy.usb.fileTransfer) wanted += "no_usb_file_transfer"
             if (!policy.usb.drives) wanted += "no_physical_media"
@@ -616,7 +641,13 @@ class Enforcer(context: Context) {
 
     // -------------------------------------------------------------- packages
 
-    private fun keepSet(policy: Policy, apps: List<ResolvedApp>): Set<String> = buildSet {
+    private fun keepSet(policy: Policy, apps: List<ResolvedApp>, yours: Set<String>): Set<String> = buildSet {
+        addAll(builtInKeep(policy, apps))
+        addAll(yours)
+    }
+
+    /** What Keeper keeps whatever the blocklist says: itself, the system, the allowed apps and their helpers. */
+    private fun builtInKeep(policy: Policy, apps: List<ResolvedApp>): Set<String> = buildSet {
         add(self)
         add("android")
         add("com.android.systemui")
@@ -637,14 +668,16 @@ class Enforcer(context: Context) {
             PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_SYSTEM_ONLY.toLong()),
         ).map { it.activityInfo.packageName }.toSet()
 
-    private fun sweepPackages(policy: Policy, apps: List<ResolvedApp>, report: Report) {
-        val keep = keepSet(policy, apps)
+    private fun sweepPackages(policy: Policy, apps: List<ResolvedApp>, yours: Set<String>, report: Report) {
+        val keep = keepSet(policy, apps, yours)
         LastPass.kept = keep
         val withIcon = activityPackages(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER))
         val homeScreens = activityPackages(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME))
+        val browsers = webLinkPackages()
         var hidden = 0
         var shown = 0
         val failed = mutableListOf<String>()
+        val removed = mutableListOf<String>()
         for (pkg in installedPackages()) {
             val isHidden = runCatching { dpm.isApplicationHidden(admin, pkg) }.getOrDefault(false)
             if (pkg in keep) {
@@ -655,19 +688,163 @@ class Enforcer(context: Context) {
                 shown++
                 continue
             }
+            val blocked = blockReason(policy, pkg, browsers)
+            // A blocked app someone installed: removed. (One that could not be removed was hidden instead.)
+            if (blocked != null && !cameWithPhone(pkg)) {
+                if (isHidden) hidden++ else removeBlocked(pkg)
+                removed += "$pkg ($blocked)" + if (isHidden) ": could not be uninstalled, so it is hidden" else ""
+                continue
+            }
+            // Installed while this pass was running: yours, so it stays. The pass it set off adds its internet.
+            if (blocked == null && !isHidden && isYoursKind(policy, pkg)) {
+                shown++
+                continue
+            }
             if (isHidden) {
                 hidden++
                 continue
             }
             // Background services with no screen of their own stay enabled. They still get
-            // no internet (firewall) and no sensors (permissions step).
-            val userFacing = pkg in withIcon || pkg in homeScreens || pkg in policy.alwaysHide
+            // no internet (firewall) and no sensors (permissions step). Blocked ones are hidden anyway.
+            val userFacing = pkg in withIcon || pkg in homeScreens || pkg in policy.alwaysHide || blocked != null
             if (!userFacing) continue
             if (hideOrSuspend(pkg)) hidden++ else failed += pkg
         }
         report.ok("Packages", "Hidden", "$hidden apps")
-        report.ok("Packages", "Kept", "$shown packages (allowed apps and system parts)")
+        report.ok("Packages", "Kept", "$shown packages (allowed apps, your apps and system parts)")
+        removed.forEach { report.warn("Packages", "Blocked app removed", it) }
         failed.forEach { report.fail("Packages", it, "Could not hide or suspend") }
+    }
+
+    // ------------------------------------------------------- your apps, blocklist
+
+    /**
+     * Your apps: installed from Play Store (while it is open) or named under userApps.preinstalled,
+     * and not blocked. They stay, reach the internet with breaks, and ask for permissions the normal way.
+     */
+    fun userApps(policy: Policy, apps: List<ResolvedApp>): Set<String> {
+        val builtIn = builtInKeep(policy, apps)
+        val browsers = webLinkPackages()
+        return installedPackages().filter { pkg ->
+            pkg !in builtIn && isYoursKind(policy, pkg) && blockReason(policy, pkg, browsers) == null
+        }.toSet()
+    }
+
+    /** Named under userApps.preinstalled, or installed later (from Play Store) while it is open. Says nothing about the blocklist. */
+    private fun isYoursKind(policy: Policy, pkg: String): Boolean = when {
+        pkg in policy.userApps.preinstalled -> true
+        cameWithPhone(pkg) -> false
+        else -> policy.userApps.playStore
+    }
+
+    /**
+     * Checks one package the moment it is installed or updated, before the full pass that follows.
+     * A blocked app is paused at once and uninstalled (or hidden, if it came with the phone).
+     * Returns why, or null when it may stay.
+     */
+    fun guard(policy: Policy, pkg: String): String? {
+        if (!isDeviceOwner() || !isInstalled(pkg)) return null
+        if (pkg in builtInKeep(policy, resolve(policy))) return null
+        val reason = blockReason(policy, pkg, webLinkPackages(pkg)) ?: return null
+        if (cameWithPhone(pkg)) hideOrSuspend(pkg) else removeBlocked(pkg)
+        return reason
+    }
+
+    private fun blockReason(policy: Policy, pkg: String, browsers: Set<String>): String? =
+        policy.blocked.reason(pkg, isGame(pkg), pkg in browsers)
+
+    /**
+     * A blocked app from Play Store: paused at once so it cannot open, then uninstalled. A device
+     * owner uninstalls without asking. If uninstalling fails, [UninstallResultReceiver] hides it.
+     */
+    private fun removeBlocked(pkg: String) {
+        runCatching { dpm.setPackagesSuspended(admin, arrayOf(pkg), true) }
+        val result = PendingIntent.getBroadcast(
+            ctx, pkg.hashCode(),
+            Intent(ctx, UninstallResultReceiver::class.java).putExtra(UninstallResultReceiver.EXTRA_PACKAGE, pkg),
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        runCatching { pm.packageInstaller.uninstall(pkg, result.intentSender) }.onFailure { hideOrSuspend(pkg) }
+    }
+
+    /** Came with the phone (a system app, even one updated from Play Store), as opposed to installed later. */
+    private fun cameWithPhone(pkg: String): Boolean =
+        applicationInfo(pkg)?.let { it.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0 } ?: false
+
+    @Suppress("DEPRECATION")
+    private fun isGame(pkg: String): Boolean =
+        applicationInfo(pkg)?.let { it.category == ApplicationInfo.CATEGORY_GAME || it.flags and ApplicationInfo.FLAG_IS_GAME != 0 } ?: false
+
+    /**
+     * Apps that open a link to any website, which only browsers do. Other apps open links to their
+     * own sites only. [pkg] limits the check to one app.
+     */
+    private fun webLinkPackages(pkg: String? = null): Set<String> {
+        val probe = Intent(Intent.ACTION_VIEW, Uri.parse("https://keeper-check.invalid/")).addCategory(Intent.CATEGORY_BROWSABLE)
+        pkg?.let { probe.setPackage(it) }
+        // Hidden apps count too, so a browser hidden earlier is not mistaken for one of your apps.
+        val flags = PackageManager.MATCH_ALL.toLong() or PackageManager.MATCH_UNINSTALLED_PACKAGES.toLong()
+        return pm.queryIntentActivities(probe, PackageManager.ResolveInfoFlags.of(flags))
+            .map { it.activityInfo.packageName }
+            .toSet()
+    }
+
+    // --------------------------------------------------------------- browser
+
+    /**
+     * The one allowed browser (Brave) gets the blocked sites as its own managed policy, the same
+     * way a company sets Chrome's. Private tabs are off (they would not keep a history) and Brave
+     * News, a feed, is off. Brave shows what it received at brave://policy.
+     */
+    private fun applyBrowser(policy: Policy, report: Report) {
+        val browser = policy.blocked.onlyBrowser ?: return
+        if (!isInstalled(browser)) {
+            return report.warn("Browser", browser, "Not installed yet. Install it from Play Store: it is the only browser allowed.")
+        }
+        val wanted = Bundle().apply {
+            putStringArray("URLBlocklist", policy.blocked.sites.toTypedArray())
+            putInt("IncognitoModeAvailability", 1)
+            putBoolean("BraveNewsDisabled", true)
+        }
+        if (!sameBundle(dpm.getApplicationRestrictions(admin, browser), wanted)) {
+            dpm.setApplicationRestrictions(admin, browser, wanted)
+        }
+        report.ok(
+            "Browser", browser,
+            "${policy.blocked.sites.size} sites blocked, private tabs off, Brave News off. To check: open brave://policy on the phone.",
+        )
+    }
+
+    private fun sameBundle(a: Bundle, b: Bundle): Boolean =
+        a.keySet() == b.keySet() && b.keySet().all { key ->
+            @Suppress("DEPRECATION")
+            val x = a.get(key)
+            @Suppress("DEPRECATION")
+            val y = b.get(key)
+            if (x is Array<*> && y is Array<*>) x.contentEquals(y) else x == y
+        }
+
+    // ---------------------------------------------------------------- breaks
+
+    /**
+     * Internet breaks run in the firewall service; this step gives Keeper what it needs (notices,
+     * and seeing when a call is on) and says whether they run.
+     */
+    private fun applyBreaks(policy: Policy, yours: Set<String>, report: Report) {
+        if (!policy.userApps.playStore && yours.isEmpty()) return
+        setGrant(self, Manifest.permission.POST_NOTIFICATIONS, DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED)
+        setGrant(self, Manifest.permission.READ_PHONE_STATE, DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED)
+        val b = policy.breaks
+        val problem = Breaks.problem(ctx)
+        when {
+            !b.enabled -> report.ok("Breaks", "Internet breaks", "Off by policy")
+            problem != null -> report.warn("Breaks", "Internet breaks", problem)
+            else -> report.ok(
+                "Breaks", "Internet breaks",
+                "After ${b.useMinutes} min in one of your apps, ${b.breakMinutes} min without internet while it is on screen. " +
+                    "Never during a call. The count starts over after ${b.resetAfterMinutes} min away.",
+            )
+        }
     }
 
     private fun hideOrSuspend(pkg: String): Boolean {
@@ -677,16 +854,19 @@ class Enforcer(context: Context) {
 
     // ----------------------------------------------------------- permissions
 
-    private fun applyPermissions(policy: Policy, state: KeeperState, apps: List<ResolvedApp>, report: Report) {
-        val mode = if (state.setupPrompts) {
-            DevicePolicyManager.PERMISSION_POLICY_PROMPT
-        } else {
-            DevicePolicyManager.PERMISSION_POLICY_AUTO_DENY
-        }
+    private fun applyPermissions(policy: Policy, state: KeeperState, apps: List<ResolvedApp>, yours: Set<String>, report: Report) {
+        // Your apps ask the normal way (WhatsApp, Teams and Zoom need the camera and microphone).
+        // The built-in apps still get exactly what the policy gives them, locked.
+        val prompts = state.setupPrompts || policy.userApps.playStore
+        val mode = if (prompts) DevicePolicyManager.PERMISSION_POLICY_PROMPT else DevicePolicyManager.PERMISSION_POLICY_AUTO_DENY
         dpm.setPermissionPolicy(admin, mode)
         report.ok(
             "Permissions", "New permission requests",
-            if (state.setupPrompts) "Prompts allowed for setup" else "Denied automatically",
+            when {
+                policy.userApps.playStore -> "Your apps ask the normal way"
+                state.setupPrompts -> "Prompts allowed for setup"
+                else -> "Denied automatically"
+            },
         )
         if (!dpm.canAdminGrantSensorsPermissions()) {
             report.warn("Permissions", "Camera, microphone, location", "Android will not let Keeper grant these. Turn on setup prompts in Admin and allow them once by hand.")
@@ -728,11 +908,26 @@ class Enforcer(context: Context) {
             }
         }
 
+        // Your apps: Keeper never locks their permissions. One it locked earlier (before the app
+        // counted as yours) is unlocked, so the app can ask again.
+        var unlocked = 0
+        for (pkg in yours) {
+            for (perm in requestedRuntimePermissions(pkg)) {
+                val current = runCatching { dpm.getPermissionGrantState(admin, pkg, perm) }.getOrNull()
+                if (current == DevicePolicyManager.PERMISSION_GRANT_STATE_DENIED &&
+                    setGrant(pkg, perm, DevicePolicyManager.PERMISSION_GRANT_STATE_DEFAULT)
+                ) {
+                    unlocked++
+                }
+            }
+        }
+        if (yours.isNotEmpty()) report.ok("Permissions", "Your apps", "Ask the normal way" + if (unlocked > 0) " ($unlocked unlocked)" else "")
+
         // Everything else on the phone: no camera, microphone, location or other sensors.
         // Hidden apps cannot run at all, so they are skipped to keep the pass quick.
         var blocked = 0
         for (pkg in installedPackages()) {
-            if (pkg == self || pkg in allowed || pkg in policy.sensorExceptions) continue
+            if (pkg == self || pkg in allowed || pkg in yours || pkg in policy.sensorExceptions) continue
             if (runCatching { dpm.isApplicationHidden(admin, pkg) }.getOrDefault(false)) continue
             blocked += denyAll(pkg, requestedRuntimePermissions(pkg).filter { it in policy.sensorPermissions })
         }
@@ -782,7 +977,7 @@ class Enforcer(context: Context) {
     private fun applyLockTask(policy: Policy, state: KeeperState, apps: List<ResolvedApp>, report: Report) {
         if (!policy.lockTask) {
             dpm.setLockTaskPackages(admin, emptyArray())
-            report.warn("Kiosk mode", "Off by policy")
+            report.ok("Kiosk mode", "Off", "Apps open normally. Keeper stays the home screen.")
             return
         }
         // Android Settings may open only inside a maintenance window that needs it: USB debugging,
@@ -837,8 +1032,13 @@ class Enforcer(context: Context) {
 
     // --------------------------------------------------------------- firewall
 
-    private fun applyFirewall(policy: Policy, apps: List<ResolvedApp>, state: KeeperState, report: Report) {
+    private fun applyFirewall(policy: Policy, apps: List<ResolvedApp>, yours: Set<String>, state: KeeperState, report: Report) {
         val internet = apps.filter { it.online }.mapNotNull { it.pkg }.toMutableSet()
+        // Google sign-in, push messages and Play Store downloads: always online, never a break.
+        val systemParts = policy.userApps.onlineSystemParts.filter { isInstalled(it) }
+        internet += systemParts
+        // Your apps: online, with internet breaks.
+        internet += yours
         // Google Maps is offline except while Admin's Maps switch is on. An offline-first map app
         // (CoMaps, Organic Maps) is online anyway, and the switch changes nothing for it.
         val maps = apps.firstOrNull { it.rule.role == "maps" }
@@ -847,13 +1047,16 @@ class Enforcer(context: Context) {
         // Cafe and hotel Wi-Fi often needs a sign-in page first; it may go online while joining.
         val signIn = if (joiningWifi(policy, state)) policy.maintenance.wifiJoinHelpers.filter { isInstalled(it) } else emptyList()
         internet += signIn
-        FirewallConfig.save(ctx, internet)
+        FirewallConfig.save(ctx, internet, yours)
         dpm.setAlwaysOnVpnPackage(admin, self, true, internet)
         FirewallVpnService.reload(ctx)
+        val builtIn = internet - yours - systemParts.toSet()
         report.ok(
             "Firewall", "Always on, lockdown",
-            if (internet.isEmpty()) "No app has internet" else "Internet only for: " + internet.joinToString(),
+            if (internet.isEmpty()) "No app has internet" else "Internet only for: " + builtIn.joinToString(),
         )
+        if (systemParts.isNotEmpty()) report.ok("Firewall", "System parts online", systemParts.joinToString())
+        if (yours.isNotEmpty()) report.ok("Firewall", "Your apps online", "${yours.size}, with internet breaks")
         if (mapsWindow) report.warn("Firewall", "Maps online", "Maps can download offline areas until ${time(state.openUntil(Window.MAPS_ONLINE))}.")
         if (maps?.online == true) report.ok("Firewall", "Maps", "Online only to download maps. It downloads the area you are in by itself on Wi-Fi.")
         if (signIn.isNotEmpty()) report.warn("Firewall", "Wi-Fi sign-in page", "May go online until ${time(state.openUntil(Window.JOIN_WIFI))}.")
@@ -870,7 +1073,27 @@ class Enforcer(context: Context) {
         val online = apps.filter { it.online }.mapNotNull { it.pkg }.distinct()
         dpm.setUserControlDisabledPackages(admin, online)
         report.ok("Background apps", "Cannot be stopped", if (online.isEmpty()) "None" else online.joinToString())
+
+        // Uninstalling is open, so apps from Play Store can be removed. The apps Keeper keeps that
+        // did not come with the phone (Notifications, Notes, Maps) cannot be. An app that is no longer
+        // kept (an older Maps choice, say) can be uninstalled again.
+        val keep = apps.mapNotNull { it.pkg }.toSet()
+        val guarded = mutableListOf<String>()
+        for (pkg in addedPackages()) {
+            val want = pkg in keep
+            if (runCatching { dpm.isUninstallBlocked(admin, pkg) }.getOrDefault(!want) != want) {
+                runCatching { dpm.setUninstallBlocked(admin, pkg, want) }
+            }
+            if (want) guarded += pkg
+        }
+        report.ok("Background apps", "Cannot be uninstalled", if (guarded.isEmpty()) "None" else guarded.joinToString())
     }
+
+    /** Installed apps that did not come with the phone. */
+    private fun addedPackages(): List<String> =
+        pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0))
+            .filter { it.flags and ApplicationInfo.FLAG_SYSTEM == 0 }
+            .map { it.packageName }
 
     // ------------------------------------------------------ lock screen, updates
 
@@ -952,6 +1175,8 @@ class Enforcer(context: Context) {
         // no_near_field_communication_radio (Android 15+) turns NFC off and keeps it off.
         val NFC_KEYS = listOf("no_near_field_communication_radio", "no_outgoing_beam")
         val INSTALL_KEYS = listOf("no_install_apps", "no_install_unknown_sources", "no_install_unknown_sources_globally")
+        // With Play Store open: installing from anywhere but Play Store stays locked.
+        val UNKNOWN_SOURCE_KEYS = listOf("no_install_unknown_sources", "no_install_unknown_sources_globally")
         val LOCATION_KEYS = listOf("no_config_location")
         // Charging and USB-C headphones keep working; only files are blocked.
         val USB_KEYS = listOf("no_usb_file_transfer", "no_physical_media")

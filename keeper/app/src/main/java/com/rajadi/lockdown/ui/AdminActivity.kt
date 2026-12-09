@@ -1,6 +1,7 @@
 package com.rajadi.lockdown.ui
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -49,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import com.rajadi.lockdown.Keeper
+import com.rajadi.lockdown.breaks.UsageWatch
 import com.rajadi.lockdown.enforce.Enforcer
 import com.rajadi.lockdown.enforce.Report
 import com.rajadi.lockdown.enforce.ReportLine
@@ -167,7 +169,11 @@ class AdminActivity : ComponentActivity() {
                         color = KeeperColors.dim,
                         fontSize = 13.sp,
                     )
-                    WindowToggle(state, policy, Window.INSTALLS, "Allow app installs", "For adding or updating Notifications, Notes or Maps.")
+                    if (policy.userApps.playStore) {
+                        WindowToggle(state, policy, Window.INSTALLS, "Allow installs from the PC", "Play Store is always open. This is for adding or updating Notifications, Notes or Maps from the PC.")
+                    } else {
+                        WindowToggle(state, policy, Window.INSTALLS, "Allow app installs", "For adding or updating Notifications, Notes or Maps.")
+                    }
                     if (mapsSwitch) {
                         WindowToggle(state, policy, Window.MAPS_ONLINE, "Let Maps go online", "So Maps can download or refresh offline areas.")
                     }
@@ -198,6 +204,26 @@ class AdminActivity : ComponentActivity() {
                             state.allowWifi = it
                             reapply("wifi for testing: $it")
                         }
+                    }
+                    if (policy.breaks.enabled && !UsageWatch.hasAccess(this@AdminActivity)) {
+                        // Internet breaks need usage access. The PC command in the README gives it too.
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            "Internet breaks are off: Keeper needs usage access. Turn on Keeper in the list that opens, then come back.",
+                            color = KeeperColors.warn,
+                            fontSize = 14.sp,
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    startActivity(
+                                        Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, Uri.parse("package:$packageName")),
+                                    )
+                                }.onFailure { runCatching { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) } }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                        ) { Text("Open usage access") }
                     }
                     Spacer(Modifier.height(12.dp))
                     Button(

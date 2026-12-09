@@ -67,15 +67,29 @@ foreach ($m in [regex]::Matches($prefs, '<long name="window_until_(\w+)" value="
     if ([long]$m.Groups[2].Value -gt $nowMs -and $nowMs -ge $openedAt) { $open[$name] = $true; Info "Admin window open right now: $name" }
 }
 
-# Allowed packages, as Keeper resolved them on this phone.
+# This folder's policy.json: kiosk mode, Play Store, the browser and the restrictions follow it.
+$policyFile = Join-Path $PSScriptRoot '..\app\src\main\assets\policy.json'
+$policyJson = if (Test-Path $policyFile) { Get-Content -Raw -Path $policyFile | ConvertFrom-Json } else { $null }
+Check 'policy.json found' ($null -ne $policyJson) $policyFile
+$playStore = [bool]($policyJson -and $policyJson.userApps -and $policyJson.userApps.playStore)
+$kiosk = -not ($policyJson -and $policyJson.lockTask -eq $false)
+$browser = if ($policyJson -and $policyJson.blocked) { $policyJson.blocked.onlyBrowser } else { $null }
+
+# Allowed packages, as Keeper resolved them on this phone, and your apps (from Play Store).
 $allowed = @{}
 $internet = @()
+$yours = @()
 foreach ($l in $report.lines | Where-Object { $_.area -eq 'Apps' -and $_.status -eq 'OK' }) {
+    if ($l.item -eq 'Your apps') {
+        if ($l.detail -notmatch '^None yet') { $yours = @($l.detail -split ',\s*' | Where-Object { $_ }) }
+        continue
+    }
     $pkg = ($l.detail -split ' ')[0].Trim()
     $allowed[$l.item] = $pkg
     if ($l.detail -match '\(internet\)') { $internet += $pkg }
 }
 Info ("Allowed apps: " + (($allowed.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ', '))
+if ($playStore) { Info ("Your apps: " + $(if ($yours.Count) { $yours -join ', ' } else { 'none yet' })) }
 
 # ------------------------------------------------------------------ device owner and kiosk
 $dp = Sh 'dumpsys device_policy'
@@ -84,7 +98,8 @@ Check 'Keeper is the device owner' ($dp -match "Device Owner:[\s\S]{0,200}packag
 Adb shell input keyevent KEYCODE_HOME | Out-Null
 Start-Sleep -Seconds 2
 $acts = Sh 'dumpsys activity activities'
-Check 'Kiosk mode (lock task) is LOCKED' ($acts -match 'mLockTaskModeState=LOCKED')
+if ($kiosk) { Check 'Kiosk mode (lock task) is LOCKED' ($acts -match 'mLockTaskModeState=LOCKED') }
+else { Check 'Kiosk mode is off (policy: apps open normally)' ($acts -notmatch 'mLockTaskModeState=LOCKED') }
 Check 'Home button lands on Keeper' ($acts -match "topResumedActivity=.*$([regex]::Escape($Keeper))/")
 
 # ------------------------------------------------------------------ USB debugging
@@ -102,12 +117,14 @@ if ($keeperDump -match 'android\.permission\.WRITE_SECURE_SETTINGS: granted=true
 $visible = @(Adb shell cmd package query-activities -a android.intent.action.MAIN -c android.intent.category.LAUNCHER --components |
     ForEach-Object { ($_ -split '/')[0].Trim() } | Where-Object { $_ } | Sort-Object -Unique)
 # Android's Settings keeps its icon (it is needed while booting) but kiosk mode blocks it; checked below.
-$expected = @($allowed.Values) + @($Keeper, 'com.android.settings')
+$expected = @($allowed.Values) + @($yours) + @($Keeper, 'com.android.settings')
 $extra = @($visible | Where-Object { $_ -notin $expected })
 Check 'Only allowed apps have icons' ($extra.Count -eq 0) ($(if ($extra.Count) { 'Unexpected: ' + ($extra -join ', ') } else { "$($visible.Count) apps with icons" }))
 
-foreach ($p in 'com.android.vending', 'com.android.chrome', 'com.google.android.youtube', 'com.google.android.gm',
-    'com.google.android.googlequicksearchbox', 'com.sec.android.app.sbrowser', 'com.sec.android.app.samsungapps', 'com.sec.android.gallery3d') {
+$mustHide = @('com.android.chrome', 'com.google.android.youtube', 'com.google.android.googlequicksearchbox',
+    'com.sec.android.app.sbrowser', 'com.sec.android.app.samsungapps', 'com.sec.android.gallery3d')
+if (-not $playStore) { $mustHide += 'com.android.vending', 'com.google.android.gm' }
+foreach ($p in $mustHide) {
     $installed = (Sh "pm path $p") -match 'package:'
     if (-not $installed) { continue }
     $out = Sh "monkey -p $p -c android.intent.category.LAUNCHER 1"
@@ -124,7 +141,9 @@ function TopAfter([string]$cmd) {
     $top = if ($t -match 'topResumedActivity=ActivityRecord\{\S+ \S+ ([^/ ]+)/') { $Matches[1] } else { '?' }
     [pscustomobject]@{ Output = $o; Top = $top }
 }
-if ($open['usbDebugging'] -or $open['usbTransfer'] -or $open['joinWifi'] -or $open['pairBluetooth']) {
+if (-not $kiosk) {
+    Info 'Kiosk mode is off, so Android Settings can open; its dangerous pages are locked by restrictions (checked below).'
+} elseif ($open['usbDebugging'] -or $open['usbTransfer'] -or $open['joinWifi'] -or $open['pairBluetooth']) {
     Info 'An Admin window that opens Android Settings is open right now; Settings checks skipped.'
 } else {
     $r = TopAfter 'am start -a android.settings.SETTINGS'
@@ -135,7 +154,12 @@ if ($open['usbDebugging'] -or $open['usbTransfer'] -or $open['joinWifi'] -or $op
     Check 'Bluetooth settings cannot open' ($r.Top -ne 'com.android.settings') "top app: $($r.Top)"
 }
 $r = TopAfter 'am start -a android.intent.action.VIEW -d https://www.youtube.com'
-Check 'Web links have nothing to open' ($r.Top -eq $Keeper) "top app: $($r.Top)"
+$browserInstalled = $browser -and ((Sh "pm path $browser") -match 'package:')
+if ($browserInstalled) {
+    Check "Web links open only in $browser (it shows YouTube as blocked)" ($r.Top -eq $Keeper -or $r.Top -eq $browser) "top app: $($r.Top)"
+} else {
+    Check 'Web links have nothing to open' ($r.Top -eq $Keeper) "top app: $($r.Top)"
+}
 foreach ($a in 'android.intent.action.ASSIST', 'android.intent.action.VOICE_COMMAND', 'android.intent.action.WEB_SEARCH', 'android.intent.action.VOICE_ASSIST') {
     $r = TopAfter "am start -a $a"
     Check "Assistant intent goes nowhere: $a" ($r.Top -eq $Keeper) "top app: $($r.Top)"
@@ -149,7 +173,10 @@ $vpnAllow = (Sh 'settings get secure always_on_vpn_lockdown_whitelist').Trim()
 Check 'Firewall is the always-on VPN' ($vpnApp -eq $Keeper) "always_on_vpn_app=$vpnApp"
 Check 'Firewall is in lockdown mode' ($vpnLock -eq '1') "always_on_vpn_lockdown=$vpnLock"
 $allowList = @(if ($vpnAllow -and $vpnAllow -ne 'null') { $vpnAllow -split ',' } else { @() }) | Where-Object { $_ } | Sort-Object
-$wantList = @($internet) | Sort-Object
+$systemOnline = @()
+$sysLine = @($report.lines | Where-Object { $_.area -eq 'Firewall' -and $_.item -eq 'System parts online' }) | Select-Object -First 1
+if ($sysLine) { $systemOnline = @($sysLine.detail -split ',\s*' | Where-Object { $_ }) }
+$wantList = @($internet) + @($yours) + @($systemOnline) | Sort-Object -Unique
 $mapsPkg = $allowed['Maps']
 # Maps, and the Wi-Fi sign-in page, may be through only while their Admin window is open.
 $mayAlso = @()
@@ -158,7 +185,7 @@ if ($open['joinWifi']) { $mayAlso += 'com.google.android.captiveportallogin', 'c
 $extraAllow = @($allowList | Where-Object { $_ -notin $wantList -and $_ -notin $mayAlso })
 $missingAllow = @($wantList | Where-Object { $_ -notin $allowList })
 $okAllow = ($extraAllow.Count -eq 0 -and $missingAllow.Count -eq 0)
-Check 'Only the internet apps bypass the firewall' $okAllow ("allowlist: [" + ($allowList -join ', ') + "]  expected: [" + ($wantList -join ', ') + "]")
+Check 'Only the internet apps (and your apps) bypass the firewall' $okAllow ("allowlist: [" + ($allowList -join ', ') + "]  expected: [" + ($wantList -join ', ') + "]")
 if ($mapsPkg -and $internet -contains $mapsPkg) { Info 'Maps is online for map downloads (an offline-first map app).' }
 elseif ($allowList -contains $mapsPkg) { Info 'Maps is online right now (Admin window).' }
 
@@ -168,7 +195,19 @@ elseif ($allowList -contains $mapsPkg) { Info 'Maps is online right now (Admin w
 $dpDump = Sh 'dumpsys device_policy'
 foreach ($role in 'Notifications', 'Notes') {
     if (-not $allowed[$role]) { continue }
-    Check "$role cannot be force-stopped" ($dpDump -match ('(?s)userControlDisabledPackages.{0,400}' + [regex]::Escape($allowed[$role])))
+    Check "$role cannot be force-stopped" ($dpDump -match ('(?s)userControlDisabledPackages(?:(?!PolicyKey).){0,3000}' + [regex]::Escape($allowed[$role])))
+}
+# Uninstalling is open for apps from Play Store, but not for the apps Keeper keeps that did not
+# come with the phone. (Android 14 and newer show this in the device policy dump.)
+foreach ($role in 'Notifications', 'Notes', 'Maps') {
+    $pkg = $allowed[$role]
+    if (-not $pkg) { continue }
+    if ((Sh "pm list packages -s $pkg") -match ('package:' + [regex]::Escape($pkg) + '(\s|$)')) { continue }
+    if ($dpDump -match 'packageUninstallBlocked') {
+        Check "$role cannot be uninstalled" ($dpDump -match ('(?s)packageUninstallBlocked; mPackageName= ' + [regex]::Escape($pkg) + '\}(?:(?!PolicyKey).){0,600}mValue= true'))
+    } else {
+        Info "$role uninstall lock: this Android version does not show it; Keeper's report lists it."
+    }
 }
 if ($allowed['Notifications']) {
     $idle = Sh 'dumpsys deviceidle whitelist'
@@ -193,13 +232,14 @@ function Restricted([string]$k) { $effective -contains $k }
 # Every restriction in policy.json (this folder's copy), plus restrictionsOutsideDebug once debug
 # mode is off, plus the ones Keeper adds by itself. Names from an Android newer than the device's
 # are skipped (the same list Keeper uses for its "Not on this Android version" warnings).
-$policyFile = Join-Path $PSScriptRoot '..\app\src\main\assets\policy.json'
-$policyJson = if (Test-Path $policyFile) { Get-Content -Raw -Path $policyFile | ConvertFrom-Json } else { $null }
-Check 'policy.json found for the restriction checks' ($null -ne $policyJson) $policyFile
 $debugMode = @($report.lines | Where-Object { $_.area -eq 'Restrictions' -and $_.item -eq 'Debug mode' }).Count -gt 0
 $newerThan = @{ 'no_add_clone_profile' = 34; 'no_grant_admin' = 34; 'disallow_config_default_apps' = 34; 'no_ultra_wideband_radio' = 34; 'no_cellular_2g' = 34;
     'no_add_private_profile' = 35; 'no_assist_content' = 35; 'no_near_field_communication_radio' = 35; 'no_sim_globally' = 35 }
-$installKeys = @('no_install_apps', 'no_install_unknown_sources', 'no_install_unknown_sources_globally')
+# With Play Store open only installing from anywhere else is locked.
+$installKeys = if ($playStore) { @('no_install_unknown_sources', 'no_install_unknown_sources_globally') }
+    else { @('no_install_apps', 'no_install_unknown_sources', 'no_install_unknown_sources_globally') }
+if ($playStore -and -not $open['installs']) { Check 'Play Store can install (no_install_apps off)' (-not (Restricted 'no_install_apps')) }
+if ($playStore) { Check 'Google sign-in allowed (no_modify_accounts off)' (-not (Restricted 'no_modify_accounts')) }
 $must = $installKeys + @('no_config_location', 'no_wifi_tethering')
 if ($policyJson) {
     $must += @($policyJson.restrictions)
@@ -319,8 +359,32 @@ if ($allowed['Phone']) {
     $bt = Granted $allowed['Phone'] 'BLUETOOTH_CONNECT'; if ($null -ne $bt) { Check 'Phone can use Bluetooth headsets and car kits' ($bt -eq $true) }
     $cam = Granted $allowed['Phone'] 'CAMERA'; if ($null -ne $cam) { Check 'Phone has no camera' ($cam -eq $false) }
 }
-$autoDeny = @($report.lines | Where-Object { $_.item -eq 'New permission requests' -and $_.detail -eq 'Denied automatically' }).Count -gt 0
-Check 'New permission requests are denied automatically' $autoDeny
+if ($playStore) {
+    $asks = @($report.lines | Where-Object { $_.item -eq 'New permission requests' -and $_.detail -eq 'Your apps ask the normal way' }).Count -gt 0
+    Check 'Your apps ask for permissions the normal way' $asks
+} else {
+    $autoDeny = @($report.lines | Where-Object { $_.item -eq 'New permission requests' -and $_.detail -eq 'Denied automatically' }).Count -gt 0
+    Check 'New permission requests are denied automatically' $autoDeny
+}
+
+# ------------------------------------------------------------------ blocklist, browser, breaks
+if ($playStore) {
+    $blockedNow = @()
+    foreach ($p in @($policyJson.blocked.packages | Where-Object { $_ -notmatch '\*' })) {
+        $listed = Sh "pm list packages $p"
+        if ($listed -match ("(?m)^package:" + [regex]::Escape($p) + "\s*$")) { $blockedNow += $p }
+    }
+    # Blocked apps that came with the phone stay installed but hidden; check none can open.
+    $openable = @($blockedNow | Where-Object { -not ((Sh "monkey -p $_ -c android.intent.category.LAUNCHER 1") -match 'No activities found') })
+    Check 'No blocked app can open' ($openable.Count -eq 0) ($(if ($openable.Count) { 'Can open: ' + ($openable -join ', ') } else { "$($blockedNow.Count) blocked apps on the phone, all hidden" }))
+    $browserLine = @($report.lines | Where-Object { $_.area -eq 'Browser' }) | Select-Object -First 1
+    if ($browserInstalled) { Check "$browser has the blocked sites" ($browserLine.status -eq 'OK') $browserLine.detail }
+    else { Info "$browser is not installed yet; install it from Play Store." }
+    $usageOp = Sh "appops get $Keeper GET_USAGE_STATS"
+    Check 'Keeper has usage access (internet breaks)' ($usageOp -match 'allow') "$usageOp  Fix: adb shell appops set $Keeper GET_USAGE_STATS allow"
+    $breakLine = @($report.lines | Where-Object { $_.area -eq 'Breaks' }) | Select-Object -First 1
+    if ($breakLine) { Check 'Internet breaks are running' ($breakLine.status -eq 'OK') $breakLine.detail }
+}
 
 # ------------------------------------------------------------------ summary
 Write-Host ''

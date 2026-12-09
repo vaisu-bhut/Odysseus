@@ -59,6 +59,7 @@ dependencies {
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.foundation)
     implementation(libs.androidx.compose.material3)
+    testImplementation(libs.junit)
 }
 
 // ------------------------------------------------------------------ policy check
@@ -132,6 +133,41 @@ fun policyProblems(text: String): List<String> {
     }
     listOf("keepEnabled", "alwaysHide", "lockTaskExtras", "sensorPermissions", "sensorExceptions", "restrictions", "restrictionsOutsideDebug")
         .forEach { namesIfPresent(root, it, "") }
+    when (val userApps = root["userApps"]) {
+        null -> Unit
+        !is Map<*, *> -> problems += "userApps must be an object { ... }"
+        else -> {
+            booleanIfPresent(userApps, "playStore", "userApps.")
+            listOf("preinstalled", "onlineSystemParts").forEach { namesIfPresent(userApps, it, "userApps.") }
+        }
+    }
+    when (val blocked = root["blocked"]) {
+        null -> Unit
+        !is Map<*, *> -> problems += "blocked must be an object { ... }"
+        else -> {
+            listOf("packages", "sites").forEach { namesIfPresent(blocked, it, "blocked.") }
+            booleanIfPresent(blocked, "games", "blocked.")
+            val browser = blocked["onlyBrowser"]
+            if (browser != null && browser !is String) problems += "blocked.onlyBrowser must be a package name in quotes"
+            (blocked["packages"] as? List<*>)?.filterIsInstance<String>()?.forEach { name ->
+                // Only a whole family can be matched: "com.facebook.*", never "com.face*" or "*.facebook".
+                if ('*' in name && (!name.endsWith(".*") || name.dropLast(2).contains('*'))) {
+                    problems += "blocked.packages: \"$name\" can only end in .* (a whole family of packages)"
+                }
+            }
+        }
+    }
+    when (val breaks = root["breaks"]) {
+        null -> Unit
+        !is Map<*, *> -> problems += "breaks must be an object { ... }"
+        else -> {
+            booleanIfPresent(breaks, "enabled", "breaks.")
+            listOf("useMinutes", "breakMinutes", "resetAfterMinutes").forEach { key ->
+                val value = breaks[key]
+                if (value != null && (value !is Int || value !in 1..1440)) problems += "breaks.$key must be a whole number of minutes from 1 to 1440, not $value"
+            }
+        }
+    }
     return problems
 }
 

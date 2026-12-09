@@ -54,7 +54,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import com.rajadi.lockdown.Keeper
+import com.rajadi.lockdown.breaks.Breaks
+import com.rajadi.lockdown.breaks.UsageWatch
 import com.rajadi.lockdown.enforce.Enforcer
+import com.rajadi.lockdown.firewall.FirewallConfig
 import com.rajadi.lockdown.policy.PolicyStore
 import com.rajadi.lockdown.state.AdminPin
 import com.rajadi.lockdown.state.KeeperState
@@ -65,6 +68,13 @@ private enum class Mode { LOADING, NOT_OWNER, READY, LOCKED }
 
 data class Tile(val label: String, val pkg: String, val icon: ImageBitmap?, val online: Boolean)
 
+/** What the right side of a home row says: a break, or the minutes on screen today. */
+private fun tileNote(pkg: String, minutes: Map<String, Int>, breaks: Map<String, Long>, timeFormat: java.text.DateFormat): String? {
+    breaks[pkg]?.let { return "break till " + timeFormat.format(java.util.Date(it)) }
+    val m = minutes[pkg] ?: return null
+    return if (m >= 60) "${m / 60} h ${m % 60} min" else "$m min"
+}
+
 data class ReviewRow(val label: String, val pkg: String?, val online: Boolean, val sharedWith: String?)
 
 /**
@@ -74,6 +84,9 @@ data class ReviewRow(val label: String, val pkg: String?, val online: Boolean, v
 class HomeActivity : ComponentActivity() {
     private var mode by mutableStateOf(Mode.LOADING)
     private var tiles by mutableStateOf<List<Tile>>(emptyList())
+    /** Minutes on screen today per app, and the apps on an internet break (until when). */
+    private var minutes by mutableStateOf<Map<String, Int>>(emptyMap())
+    private var breaks by mutableStateOf<Map<String, Long>>(emptyMap())
     private var review by mutableStateOf<List<ReviewRow>>(emptyList())
     private var working by mutableStateOf(false)
     /** The phone can only be locked once the Admin PIN exists. Checked again each time Home shows. */
@@ -102,6 +115,8 @@ class HomeActivity : ComponentActivity() {
                     Mode.LOCKED -> HomeScreen(
                         shown = shown,
                         tiles = tiles,
+                        minutes = minutes,
+                        breaks = breaks,
                         grayscale = grayscale,
                         onOpen = ::open,
                         onSettings = { startActivity(Intent(this, SettingsActivity::class.java)) },
@@ -157,6 +172,7 @@ class HomeActivity : ComponentActivity() {
                 // A pass that finished while Home was hidden (an app installed from Admin) may have
                 // changed the list, so it is built again; plain Home presses reuse it.
                 if (ready == null || rebuildTiles || state.lastApplyAt > tilesBuiltAt) buildTilesInBackground()
+                refreshMinutesInBackground()
                 startKioskIfAllowed()
                 // A light safety net: re-check the whole phone at most every six hours, and at once
                 // when an Admin maintenance window is past its time (in case its alarm was late).
@@ -183,24 +199,50 @@ class HomeActivity : ComponentActivity() {
         }
     }
 
-    /** Looks the apps and their icons up off the main thread, then shows and keeps the result. */
+    /**
+     * Looks the apps and their icons up off the main thread, then shows and keeps the result: the
+     * built-in apps first, in policy order, then your apps from Play Store in name order.
+     */
     private fun buildTilesInBackground() {
         val app = applicationContext
         tilesBuiltAt = System.currentTimeMillis()
         tileWorker.execute {
             val pm = app.packageManager
-            val built = Enforcer(app).resolve(PolicyStore.get(app))
+            fun icon(pkg: String) = runCatching { pm.getApplicationIcon(pkg).toBitmap(96, 96).asImageBitmap() }.getOrNull()
+            val builtIn = Enforcer(app).resolve(PolicyStore.get(app))
                 // A role that shares its app with an earlier role (dialer and contacts in one app) gets no second tile.
                 .filter { it.rule.showOnHome && it.pkg != null && it.sharedWith == null }
                 .mapNotNull { resolved ->
                     val pkg = resolved.pkg ?: return@mapNotNull null
                     if (pm.getLaunchIntentForPackage(pkg) == null) return@mapNotNull null
-                    val icon = runCatching { pm.getApplicationIcon(pkg).toBitmap(96, 96).asImageBitmap() }.getOrNull()
-                    Tile(resolved.rule.label, pkg, icon, resolved.online)
+                    Tile(resolved.rule.label, pkg, icon(pkg), resolved.online)
                 }
-                .distinctBy { it.pkg }
+            // Your apps, as the last pass found them.
+            val yours = FirewallConfig.loadBreakApps(app)
+                .filter { pm.getLaunchIntentForPackage(it) != null }
+                .mapNotNull { pkg ->
+                    val label = runCatching {
+                        pm.getApplicationLabel(pm.getApplicationInfo(pkg, android.content.pm.PackageManager.ApplicationInfoFlags.of(0))).toString()
+                    }.getOrNull() ?: return@mapNotNull null
+                    Tile(label, pkg, icon(pkg), online = true)
+                }
+                .sortedBy { it.label.lowercase() }
+            val built = (builtIn + yours).distinctBy { it.pkg }
             cachedTiles = built
             runOnUiThread { tiles = built }
+        }
+    }
+
+    /** Today's minutes per app (reading the day's usage takes a moment) and the current breaks. */
+    private fun refreshMinutesInBackground() {
+        val app = applicationContext
+        breaks = Breaks.endsAt
+        tileWorker.execute {
+            val today = runCatching { UsageWatch.minutesToday(app) }.getOrDefault(emptyMap())
+            runOnUiThread {
+                minutes = today
+                breaks = Breaks.endsAt
+            }
         }
     }
 
@@ -238,6 +280,8 @@ class HomeActivity : ComponentActivity() {
 private fun HomeScreen(
     shown: Int,
     tiles: List<Tile>,
+    minutes: Map<String, Int>,
+    breaks: Map<String, Long>,
     grayscale: Boolean,
     onOpen: (Tile) -> Unit,
     onSettings: () -> Unit,
@@ -265,6 +309,7 @@ private fun HomeScreen(
         onDispose { context.unregisterReceiver(receiver) }
     }
     val timePattern = if (DateFormat.is24HourFormat(context)) "HH:mm" else "h:mm"
+    val noteTime = remember { java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT) }
     val iconFilter = remember(grayscale) {
         if (grayscale) ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) }) else null
     }
@@ -312,7 +357,14 @@ private fun HomeScreen(
                     }
                     Spacer(Modifier.size(18.dp))
                     Text(tile.label, color = KeeperColors.ink, fontSize = 22.sp, modifier = Modifier.weight(1f))
-                    if (tile.online) Text("online", color = KeeperColors.dim, fontSize = 13.sp, maxLines = 1)
+                    tileNote(tile.pkg, minutes, breaks, noteTime)?.let { note ->
+                        Text(
+                            note,
+                            color = if (tile.pkg in breaks) KeeperColors.warn else KeeperColors.dim,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         },
@@ -333,17 +385,27 @@ private fun HomeScreen(
 
 @Composable
 private fun ReviewScreen(rows: List<ReviewRow>, working: Boolean, pinSet: Boolean, onLock: () -> Unit, onCreatePin: () -> Unit) {
+    val context = LocalContext.current
     FitOrScroll(top = {
         Text("Ready to lock", color = KeeperColors.ink, fontSize = 30.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(8.dp))
+        val playStore = remember { PolicyStore.get(context).userApps.playStore }
         Text(
-            "Keeper is in charge of this phone. These apps will stay. Everything else gets hidden, and only the apps marked online can reach the internet.",
+            if (playStore) {
+                "Keeper is in charge of this phone. These built-in apps stay, and so does anything you install from Play Store. Everything else that came with the phone gets hidden."
+            } else {
+                "Keeper is in charge of this phone. These apps will stay. Everything else gets hidden, and only the apps marked online can reach the internet."
+            },
             color = KeeperColors.dim,
             fontSize = 15.sp,
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            "Install anything you still need first. After locking, installs are blocked until you allow them in Admin.",
+            if (playStore) {
+                "Play Store stays open. Social media, short video, games and every browser but Brave are removed the moment they install. Apps you use for a long stretch get short internet breaks."
+            } else {
+                "Install anything you still need first. After locking, installs are blocked until you allow them in Admin."
+            },
             color = KeeperColors.warn,
             fontSize = 14.sp,
         )

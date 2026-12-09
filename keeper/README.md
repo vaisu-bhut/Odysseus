@@ -1,8 +1,10 @@
 # Lockdown phone: Keeper
 
-Keeper turns an Android phone into a calm, single-purpose phone. It keeps a short list of apps,
-hides everything else, and lets only the Notifications and Notes apps reach the internet, plus Maps
-for downloading maps. It needs no root and no custom OS. It uses Android's built-in "device owner" mode, the same mode companies use for managed phones.
+Keeper turns an Android phone into a calm phone for work. Play Store stays open, but social media,
+short video, streaming, dating apps, games and every browser except Brave can never be on the phone.
+Apps you install get the internet with short internet breaks, never during a call. Of the apps that
+came with the phone, Keeper keeps a short list and hides the rest. It needs no root and no custom OS.
+It uses Android's built-in "device owner" mode, the same mode companies use for managed phones.
 
 - Test phone: Samsung Galaxy F22, Android 13, One UI 5.1
 - Real phone: Samsung Galaxy S23 FE, Android 16, One UI 8.5
@@ -23,8 +25,11 @@ for downloading maps. It needs no root and no custom OS. It uses Android's built
 | Notifications ([../notifications](../notifications/README.md)) | **Yes** | Notifications |
 | Notes ([../notes](../notes/README.md)) | **Yes** | Microphone for voice notes |
 | Keeper Settings | No | Volume, brightness, screen timeout |
+| Play Store | **Yes** | Installs anything that is not blocked. Google sign-in works |
+| Your apps: anything from Play Store (Slack, Teams, WhatsApp, Zoom, LinkedIn, Brave...), plus Gmail and Meet | **Yes**, with internet breaks | Ask for permissions the normal way |
 
-Everything else is hidden, has no internet, and has no camera, microphone, location or other sensors.
+Everything else that came with the phone is hidden, has no internet, and has no camera, microphone,
+location or other sensors.
 
 **Maps downloads your area by itself.** Organic Maps (free, open source, no account, no ads)
 downloads the map of the area you are in as soon as it is open on Wi-Fi; Boston is one 96 MB
@@ -36,7 +41,8 @@ same app family, but it routes by subway only. If neither is installed, Google M
 it stays offline, its offline areas are downloaded by hand inside Admin's **Let Maps go online**, and
 offline it gives driving directions only.
 Assistants and AI (Google app, Gemini, Bixby, Circle to Search, Galaxy AI services), payments,
-stores, browsers, Gallery, Quick Share, Secure Folder, DeX and Modes & Routines are hidden.
+Galaxy Store, Chrome and the other browsers, Gallery, Quick Share, Secure Folder, DeX and Modes &
+Routines are hidden.
 
 Radios and the cable (each can be changed in `policy.json`):
 
@@ -51,38 +57,94 @@ Radios and the cable (each can be changed in `policy.json`):
 `"wifi": false` and `"bluetooth": false` turn them off and lock them off instead. More on what can
 and cannot get in: [../docs/s23-fe-risks-and-security.md](../docs/s23-fe-risks-and-security.md).
 
+## Play Store, the blocklist and Brave
+
+Play Store stays open, and you can sign in to Google there. An app you install shows on the home
+screen at once, after the apps Keeper keeps. Installing from anywhere else (an APK file, the PC)
+stays locked except inside Admin's **Allow installs from the PC**.
+
+`blocked` in `policy.json` lists what can never be on the phone:
+
+- **Apps by name** (78 names): Instagram, Facebook, Threads, X, Snapchat, Reddit, Pinterest, Tumblr,
+  Bluesky, BeReal, Quora, TikTok, every YouTube app and client, Likee, Twitch, Kick, Rumble, 9GAG,
+  Imgur, the Google app and Google News, Flipboard, Discord, Telegram, Netflix, Prime Video,
+  Disney+, Hulu, Max, Peacock, Paramount+, Crunchyroll, Tinder, Bumble, Hinge, OkCupid, Galaxy
+  Store, and every known browser. A name ending in `.*` takes the whole family: `com.instagram.*`
+  also catches Instagram Lite.
+- **Every game**: any app that tells Android it is a game.
+- **Every browser except Brave**: any app that can open links to every website counts as a browser,
+  whatever its name.
+
+A blocked app installed from Play Store is uninstalled within a second or two. A blocked app that
+came with the phone (Chrome, YouTube) cannot be uninstalled, so it stays hidden and cannot open.
+
+Inside Brave, Keeper blocks 52 sites (the web versions of the blocked apps) and turns off private
+tabs and Brave News, through Brave's managed settings, the way a company sets them. Open
+`brave://policy` on the phone once to check that `URLBlocklist` is listed.
+
+Allowed: Gmail, Google Meet, LinkedIn, Slack, Teams, WhatsApp, Zoom, and anything else that is not
+on the list.
+
+## Internet breaks
+
+- After **25 minutes** in one of your apps without a pause, that app gets a **5-minute internet
+  break**: while it is on screen, it cannot reach the internet. In the background it stays online,
+  so calls and messages still arrive.
+- Each app has its own count. It starts over once the app has been away for 5 minutes, so a quick
+  switch to another app does not reset it.
+- **Never during a call.** A call in WhatsApp, Teams, Slack, Zoom, Meet or the Phone app ends every
+  break and pauses the count. Keeper sees calls the way Android does (the call audio mode), so any
+  app's call counts.
+- A quiet notification names the app and says when its break ends. The home screen shows "break
+  till 3:45" next to it, and next to each of your apps the minutes used today.
+- The apps Keeper keeps (Notifications, Notes, Play Store, Maps) and the system parts (Google
+  sign-in and push messages, account sync, downloads) never get breaks.
+- The numbers are in `breaks` in `policy.json`; `"enabled": false` turns breaks off.
+- Breaks need usage access, given once from the PC (setup step 5). Without it, Admin shows a warning
+  and an **Open usage access** button.
+
 ## How it stays locked
 
-The rule is **default deny**. Keeper lists what is allowed, never what is blocked, so features that
-arrive in future Android versions are blocked without changes.
+The rule is **default deny** for everything that came with the phone. Keeper lists what is allowed,
+never what is blocked, so features that arrive in future Android versions are blocked without
+changes. Apps you install yourself are the one exception: Play Store is open, and the blocklist says
+what can never be installed.
 
-1. **Hiding.** Any package with an app icon or a home screen that is not on the list gets hidden,
-   along with the names under `alwaysHide`. Keeper re-checks after every boot, after any app install
-   or update, when an app it does not keep is switched on or gets an icon, and on its home screen
-   every six hours.
-2. **Kiosk mode (lock task).** Only the allowed apps can open at all, and an allowed app cannot pull
-   another app's screen into its own window either (for example a Settings page from inside Maps).
-   The quick settings panel is disabled. Android's Settings app cannot be opened. A short list of
-   system screens may still appear: permission prompts, the in-call screen, the "open with" chooser,
-   file and ringtone pickers, emergency alerts and Samsung SOS. In debug mode, and while Admin's
-   **Allow USB debugging** is on, Android's "Allow USB debugging?" prompt may appear too, so a new
-   PC can be allowed. A PC allowed with "Always allow from this computer" stays allowed: Keeper
-   turns off Android's habit of forgetting it after 7 days without a connection.
-3. **Firewall.** Keeper runs an always-on VPN in lockdown mode that drops every packet. The
-   internet apps (Notifications, Notes, and Maps for map downloads) are routed around it. If the firewall stops, lockdown mode blocks everything else.
-4. **Permissions.** New permission requests are denied automatically. Each allowed app gets only the
-   permissions listed for it. Every other app and service loses camera, microphone, location and the
-   other sensors, except for the few system parts that emergency calls and Maps' GPS depend on.
-5. **Restrictions.** No installs, no uninstalls, no new accounts or users, no VPN or Private DNS
-   changes, no date changes, no assistant screen reading, no autofill, no overlays, no file
-   transfer over USB, and more. Out of debug mode: no USB debugging, no factory reset from Settings,
-   no safe mode. A restriction that is not in force after a pass is a FAIL in the report; only one
-   that belongs to a newer Android version than the phone's is a warning.
+1. **Hiding.** Any package that came with the phone and has an app icon or a home screen, but is not
+   on the list, gets hidden, along with the names under `alwaysHide` and anything blocked. Apps
+   from Play Store stay visible unless they are blocked. Keeper re-checks after every boot, after
+   any app install or update, when an app it does not keep is switched on or gets an icon, and on
+   its home screen every six hours.
+2. **Kiosk mode (lock task)**, off now that Play Store is open (`"lockTask": false`): apps open
+   normally and Android Settings opens, but the risky settings stay locked by the restrictions below.
+   With `"lockTask": true` (and Play Store closed) only the allowed apps can open at all, an allowed
+   app cannot pull another app's screen into its own window, the quick settings panel is disabled,
+   and Android's Settings app cannot be opened. A short list of system screens may still appear:
+   permission prompts, the in-call screen, the "open with" chooser, file and ringtone pickers,
+   emergency alerts and Samsung SOS. In debug mode, and while Admin's **Allow USB debugging** is on,
+   Android's "Allow USB debugging?" prompt may appear too, so a new PC can be allowed. A PC allowed
+   with "Always allow from this computer" stays allowed: Keeper turns off Android's habit of
+   forgetting it after 7 days without a connection.
+3. **Firewall.** Keeper runs an always-on VPN in lockdown mode that drops every packet. The internet
+   apps (Notifications, Notes, Play Store, and Maps for map downloads), your apps, and Google's
+   system parts are routed around it. An internet break takes one of your apps off that list while
+   it is on screen. If the firewall stops, lockdown mode blocks everything else.
+4. **Permissions.** Each app Keeper keeps gets only the permissions listed for it. Every other app
+   and service that came with the phone loses camera, microphone, location and the other sensors,
+   except for the few system parts that emergency calls and Maps' GPS depend on. Your apps ask the
+   normal way, and you decide.
+5. **Restrictions.** No installs from outside Play Store, no new users or work profiles, no VPN or
+   Private DNS changes, no date changes, no assistant screen reading, no autofill, no overlays, no
+   file transfer over USB, and more. Google accounts can be added, and apps from Play Store can be
+   uninstalled; Notifications, Notes and Maps cannot. Out of debug mode: no USB debugging, no
+   factory reset from Settings, no safe mode. A restriction that is not in force after a pass is a
+   FAIL in the report; only one that belongs to a newer Android version than the phone's is a
+   warning.
 6. **Background apps.** Nobody can force-stop the internet apps or clear their data, and Android
    never puts them in its "restricted" battery bucket, so messages and notes keep syncing. Deep
    sleep (Doze) is separate: the Notifications setup script adds that app to Android's battery
    allowlist from the PC, so right-away messages are not held for hours.
-7. **Admin windows.** Every Admin switch (installs, Maps online for Google Maps, permission prompts, USB debugging,
+7. **Admin windows.** Every Admin switch (installs from the PC, Maps online for Google Maps, permission prompts, USB debugging,
    USB file transfer, joining Wi-Fi, pairing Bluetooth) opens one thing for a set number of minutes
    (`maintenance.minutes` in `policy.json`) and closes by itself: an exact alarm re-applies the
    policy on the minute, and so does the home screen if it shows after the time is up. A restart
@@ -103,7 +165,8 @@ app/src/main/java/com/rajadi/lockdown/
   enforce/Enforcer.kt                applies the policy through DevicePolicyManager
   policy/Policy.kt                   reads policy.json; keeps the last good one in case of a bad edit
   policy/FallbackPolicy.kt           built-in policy for a phone that never read a good policy.json
-  firewall/FirewallVpnService.kt     the drop-everything VPN
+  firewall/FirewallVpnService.kt     the drop-everything VPN; also runs the internet-break check
+  breaks/                            internet breaks: the 25/5 rule, which app is on screen, calls
   ui/HomeActivity.kt                 home screen, first-run review, "Lock this phone"
   ui/AdminActivity.kt                PIN-protected switches and the last report
   ui/SettingsActivity.kt             volume, brightness, screen timeout
@@ -112,10 +175,13 @@ app/src/main/java/com/rajadi/lockdown/
   receivers/BootReceiver.kt          re-applies after restart and after Keeper is updated
   receivers/WindowCloseReceiver.kt   closes Admin windows on time, and re-checks them when the clock changes
   receivers/DebugRemoveReceiver.kt   removal from the PC while debugMode is on
+  receivers/UninstallResultReceiver.kt  hides a blocked app that could not be uninstalled
+app/src/test/                        unit tests: break rule, blocklist (gradlew.bat test)
 tools/verify-lockdown.ps1            checks the lockdown on a connected phone or emulator
 ```
 
-Stack: Kotlin, Jetpack Compose, Gradle (Kotlin DSL). No third-party libraries.
+Stack: Kotlin, Jetpack Compose, Gradle (Kotlin DSL). No third-party libraries in the app (JUnit for
+the tests).
 
 ## Build
 
@@ -172,6 +238,10 @@ either. This needs one permission from the PC (setup step 5). Set `"animations":
    ```
    adb shell pm grant com.rajadi.lockdown android.permission.WRITE_SECURE_SETTINGS
    ```
+   And give Keeper usage access, which internet breaks need (it sees which app is on screen):
+   ```
+   adb shell appops set com.rajadi.lockdown GET_USAGE_STATS allow
+   ```
 6. Install **Organic Maps** from Google Play (free, no account). Once the phone is locked, open Maps
    at home on Wi-Fi: the Boston map downloads by itself. Then, once, get the whole state: Menu >
    Download Maps > search Massachusetts > **Download all** (5 maps, about 230 MB on the phone).
@@ -180,11 +250,14 @@ either. This needs one permission from the PC (setup step 5). Set `"animations":
    comes back to the list. **Lock this phone** stays greyed out until the PIN exists.
 8. Tap **Lock this phone**. Long-press the clock to open Admin (PIN) and read the report.
 9. The F22 has no T-Mobile data, so in Admin turn on **Wi-Fi for testing**. Apps stay firewalled.
+10. Open Play Store, sign in to Google, and install Brave, Slack, Teams, WhatsApp and whatever else
+    you use. Open `brave://policy` in Brave and check that `URLBlocklist` is listed.
 
 ## Test checklist
 
 First run the automatic checks with the phone connected (debug build of Keeper). They cover icons,
-kiosk mode, blocked Settings, links and assistants, firewall, restrictions, radios and permissions:
+kiosk mode, links and assistants, firewall, restrictions, radios, permissions, blocked apps, Brave's
+sites and internet breaks:
 
 ```
 powershell -ExecutionPolicy Bypass -File tools\verify-lockdown.ps1
@@ -192,16 +265,23 @@ powershell -ExecutionPolicy Bypass -File tools\verify-lockdown.ps1
 
 Then check by hand what a script cannot:
 
-- [ ] Home shows only the allowed apps. The app drawer, Play Store and Settings cannot be reached.
-- [ ] Pull down the status bar: notifications show, quick settings toggles do not.
+- [ ] Home shows the allowed apps, then your apps. The app drawer cannot be reached.
+- [ ] Pull down the status bar: notifications show; quick settings cannot add a Wi-Fi network, turn
+      on the hotspot or change the VPN.
 - [ ] Calls in and out, SMS in and out, emergency dialer from the lock screen.
+- [ ] Install Slack or Teams from Play Store: it shows on home at once and works online.
+- [ ] Install a blocked app from Play Store (Instagram, a game, Chrome): it is gone within seconds.
+- [ ] Brave: `brave://policy` lists `URLBlocklist`; youtube.com does not load; no private tab.
+- [ ] Use one of your apps for 25 minutes: it goes offline for 5 minutes while on screen, and a
+      notification says until when. Start a WhatsApp or Meet call during the break: the break ends
+      at once and the call works.
 - [ ] Maps finds your location. Opened on Wi-Fi, it downloads the map of where you are without a
       tap. With Wi-Fi and mobile data off, it still shows the map and gives walking directions.
 - [ ] Camera takes photos. Tapping the thumbnail does nothing (no gallery).
 - [ ] My Files opens music and photos.
 - [ ] Any non-internet app (for example Camera or Clock) cannot load anything online.
-- [ ] Install the Notifications or Notes app with **Allow app installs** on: it appears, is online,
-      and installs are blocked again once the switch is off.
+- [ ] Install the Notifications or Notes app with **Allow installs from the PC** on: it appears, is
+      online, and installs from the PC are blocked again once the switch is off.
 - [ ] Long-press the power button: Bixby or Gemini does not open.
 - [ ] Wi-Fi: the saved network connects; a new one can only be added inside **Join a Wi-Fi network**;
       a cafe sign-in page opens during that window.
@@ -347,8 +427,26 @@ They belong to newer Android versions; the apps they would cover are hidden anyw
 | Android 16 (API 36) | 76 passed, 0 failed (now checks every restriction in `policy.json`) | Closing **Pair a Bluetooth device** took the safe list and restarted Bluetooth; System UI on the kiosk list in debug mode; allowed PCs kept; no repeat passes from the new app-change watcher; a broken `policy.json` (a stray comma, `"wifi": "on"`) stops the build with the line or value named |
 | Android 13 (API 33) | 67 passed, 0 failed, also after a restart | The five newer-Android restriction names show as "Not on this Android version", not failures; a restart closed an open **Allow app installs** window and blocked installs again |
 
+9 Dec 2026, Play Store, blocklist and internet breaks (Android 16 emulator, Keeper updated in place
+from the strict build):
+
+| Check | Result |
+|---|---|
+| The update applied the new policy at once: kiosk off, Play Store and Gmail on home, Google services online, all 32 restrictions on | Pass |
+| Test apps named like TikTok (`com.zhiliaoapp.musically`), marked as a game, and a plain browser: each uninstalled within 1-2 s of installing | Pass |
+| A test work app: on home after the built-in apps, online, never hidden, also when installed while a pass was running | Pass |
+| 1-minute test break: offline about 63 s in while on screen, online in the background, offline again on return, back online when the minute ended | Pass |
+| Notifications, Notes and Maps cannot be uninstalled; apps from Play Store can | Pass |
+| `verify-lockdown.ps1` | 77 passed, 0 failed |
+| Unit tests (break rule, which app is on screen, blocklist) | 15 passed |
+
+Fixed while testing: an app installed while a pass was already running was hidden for up to 25 s;
+coming back to an app on a break could stay online for up to 5 s (Keeper now checks every 2 s
+during a break); with uninstalls open, Notifications, Notes and Maps could have been uninstalled.
+
 Not covered by the emulator: calls and SMS on a real network, Samsung's own apps and AI features,
-NFC hardware, eSIM, battery behaviour. Those need the F22 and then the S23 FE.
+NFC hardware, eSIM, battery behaviour. Those need the F22 and then the S23 FE. Brave's site list and
+a real WhatsApp, Teams or Meet call during a break are also still to test on the phone.
 
 ## Moving to the Galaxy S23 FE
 
@@ -358,10 +456,10 @@ NFC hardware, eSIM, battery behaviour. Those need the F22 and then the S23 FE.
 3. Same steps as the F22 from step 3. Check the S23 FE-only items: NFC on, Samsung Wallet hidden,
    Circle to Search and Gemini blocked, DeX blocked, eSIM data working.
 4. When everything passes, set `"debugMode": false` in `policy.json`, rebuild, and update Keeper
-   (Admin > Allow app installs, `adb install -r`, switch off again). Keeper re-applies itself
+   (Admin > Allow installs from the PC, `adb install -r`, switch off again). Keeper re-applies itself
    right after the update.
-5. To update Keeper later, with debug mode off: Admin > **Allow USB debugging** and **Allow app
-   installs**, `adb install -r`, then switch both off. If the report says USB debugging is still
+5. To update Keeper later, with debug mode off: Admin > **Allow USB debugging** and **Allow installs
+   from the PC**, `adb install -r`, then switch both off. If the report says USB debugging is still
    off, Android Settings is open while that switch is on: turn on USB debugging in Developer options.
    The PC allowed during setup stays allowed; a new PC can be allowed while the switch is on.
 
@@ -388,6 +486,10 @@ fallbacks look the app up the standard Android way (`default:dialer`, `default:s
 newer Android version than the phone's is a warning in the report (Keeper and the check script keep a
 short list of those); any other name that does not take effect, a typo included, is a FAIL.
 
+**Blocklist and breaks:** add a package name to `blocked.packages` (a family ends in `.*`) or a site
+to `blocked.sites`; take a name off to allow it. `userApps.preinstalled` makes an app that came with
+the phone count as yours (Gmail, Meet, LinkedIn). The minutes are in `breaks`.
+
 The build checks `policy.json` before anything else and stops on a mistake: a comma before `]` or
 `}`, a missing comma, `"wifi": "on"`, `"internet": "yes"`, or a switch such as `debugMode` that is
 not `true` or `false`. Run it alone with `gradlew.bat :app:checkPolicy`. If a broken file still
@@ -397,8 +499,14 @@ working.
 
 ## Known limits
 
-- **Google push notifications** run through Google Play services, which stays offline. The
-  Notifications app keeps its own connection to your server instead.
+- **Brave's site list is not proven yet:** Brave was not on the emulator. Check `brave://policy` on
+  the phone once. The list covers Brave only: a web page shown inside another app's own viewer is
+  not checked against it.
+- **Up to 2 seconds online** when you come back to an app on a break, before Keeper notices.
+- **Calls are seen through Android's call audio mode**, which WhatsApp, Teams, Slack, Zoom and Meet
+  set during a call. Not yet tried with a real call on the phone.
+- **Breaks need usage access** from the PC (setup step 5). Without it there are no breaks, and
+  Admin says so.
 - **Organic Maps has no live times:** transit routes come from the map, not from timetables, so
   there are no "next bus in 4 minutes" times, no delays and no traffic. Check live times on the PC
   before a bus trip if they matter.

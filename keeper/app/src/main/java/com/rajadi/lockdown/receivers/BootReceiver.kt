@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import com.rajadi.lockdown.Keeper
+import com.rajadi.lockdown.breaks.Breaks
 import com.rajadi.lockdown.state.KeeperState
 
 /**
@@ -18,6 +19,7 @@ class BootReceiver : BroadcastReceiver() {
         when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED -> {
                 KeeperState(context).closeAllWindows()
+                Breaks.clear(context)
                 Keeper.applyAsync(context, "boot")
             }
             Intent.ACTION_MY_PACKAGE_REPLACED -> Keeper.applyAsync(context, "Keeper updated")
