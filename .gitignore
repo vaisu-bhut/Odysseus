@@ -1,26 +1,17 @@
-# One repository for the whole lockdown app. Each part may add its own .gitignore too.
+# Odysseus. The app folder adds its own .gitignore too.
 
-# Secrets and local test data: tokens, test PINs, local inbox
+# Secrets and local test data: signing keys, test PINs
 .local/
-*.auto.tfvars
-terraform.tfvars
+*.jks
+*.keystore
 
 # Build output and machine-specific files
 build/
 .gradle/
 .kotlin/
 local.properties
-target/
-node_modules/
-__pycache__/
-*.pyc
 *.apk
 *.aab
-
-# Terraform state (holds resource details; keep it out of git)
-.terraform/
-*.tfstate
-*.tfstate.*
 
 # Editors and OS
 .idea/
