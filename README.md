@@ -17,6 +17,13 @@ docs\         before locking the real phone: what can break, how to get out, wha
 
 Notes, mail and messages use ordinary apps from Play Store (Google Keep, Gmail, Slack, Teams).
 
+## Download
+
+The newest build, published on every push to `main`:
+https://github.com/vaisu-bhut/Odysseus/releases/latest/download/odysseus.apk
+
+Installing it is part of setting up a phone (odysseus/README.md, Set up a phone).
+
 ## Requirements
 
 - Android 13 or newer, any brand, phone or tablet, with Google Play.

@@ -16,23 +16,23 @@ android {
         // Android 13. Covers the Galaxy F22 (test phone) and the Galaxy S23 FE (Android 16).
         minSdk = 33
         targetSdk = 36
-        // Google Play needs a higher number for every upload. The release workflow sets it from the
-        // GitHub run; builds on this PC stay at 1.
+        // Android installs an update only if this number is higher. The release workflow sets it
+        // from the GitHub run; builds on this PC stay at 1.
         val build = System.getenv("ODYSSEUS_VERSION_CODE")?.toIntOrNull() ?: 1
         versionCode = build
         versionName = "0.1.$build"
     }
 
-    // The upload key for Google Play. The release workflow writes it from GitHub secrets and passes
-    // its path and passwords in these variables; it never lives in the repo.
-    val uploadKey = System.getenv("ODYSSEUS_UPLOAD_STORE_FILE")?.let { file(it) }?.takeIf { it.isFile }
+    // The release key. The release workflow writes it from GitHub secrets and passes its path and
+    // passwords in these variables; it never lives in the repo.
+    val releaseKey = System.getenv("ODYSSEUS_KEYSTORE_FILE")?.let { file(it) }?.takeIf { it.isFile }
     signingConfigs {
-        if (uploadKey != null) {
-            create("upload") {
-                storeFile = uploadKey
-                storePassword = System.getenv("ODYSSEUS_UPLOAD_STORE_PASSWORD")
-                keyAlias = System.getenv("ODYSSEUS_UPLOAD_KEY_ALIAS")
-                keyPassword = System.getenv("ODYSSEUS_UPLOAD_KEY_PASSWORD")
+        if (releaseKey != null) {
+            create("release") {
+                storeFile = releaseKey
+                storePassword = System.getenv("ODYSSEUS_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("ODYSSEUS_KEY_ALIAS")
+                keyPassword = System.getenv("ODYSSEUS_KEY_PASSWORD")
             }
         }
     }
@@ -44,10 +44,10 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // On GitHub: signed with the upload key, for Google Play. On this PC: signed with this
-            // PC's own key (~/.android/debug.keystore), the same one the test builds use, so a
-            // release build installs over a test build in place.
-            signingConfig = signingConfigs.findByName("upload") ?: signingConfigs.getByName("debug")
+            // On GitHub: signed with the release key, for the download link. On this PC: signed
+            // with this PC's own key (~/.android/debug.keystore), the same one the test builds use,
+            // so a release build installs over a test build in place.
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 

@@ -124,12 +124,28 @@ the tests).
 You need Android Studio (it brings Java and the Android SDK). Open this folder in Android Studio,
 let it sync, then **Build > Build APK(s)**. The APK lands in `app/build/outputs/apk/debug/`.
 
-**For the real phone, use the release build** (`gradlew.bat assembleRelease`, APK in
-`app/build/outputs/apk/release/`). It is optimized and shrunk by R8, and its screens run several
-times faster than the debug build's. For now it is signed with this PC's key
-(`%USERPROFILE%\.android\debug.keystore`), the same as the debug build. **Back up that key file:**
-Odysseus can only ever be updated with the key it was first installed with. The check script needs
-the debug build (it reads Odysseus's report through `run-as`).
+**Releases.** Every push to `main` runs the policy check and unit tests on GitHub
+(`.github/workflows/release.yml`). Once the release key is in the repository's secrets, it also
+builds the release APK (optimized by R8: its screens run several times faster than the debug
+build's), signs it, and publishes it as a GitHub Release, version `0.1.<run number><attempt>`. The
+newest one is always at this link, with its SHA-256 next to it:
+
+https://github.com/vaisu-bhut/Odysseus/releases/latest/download/odysseus.apk
+
+**The release key**, made once on this PC. It asks for a password: use one password for both.
+```
+keytool -genkeypair -keystore %USERPROFILE%\odysseus-release.jks -alias odysseus -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Odysseus"
+```
+Then add four repository secrets (Settings > Secrets and variables > Actions): `KEYSTORE_BASE64` (the
+file, base64: `[Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:USERPROFILE\odysseus-release.jks")) | Set-Clipboard`
+in PowerShell), `KEYSTORE_PASSWORD`, `KEY_ALIAS` (`odysseus`) and `KEY_PASSWORD` (the same password).
+**Back the file and password up:** Android updates an app only with the key it was first installed
+with, so without it a phone can only take a new build after a reset.
+
+**On this PC**, `gradlew.bat assembleRelease` builds the same optimized APK, signed with this PC's
+own key (`%USERPROFILE%\.android\debug.keystore`) like the debug build, so it installs over a test
+build. It cannot update a phone running the build from the link, nor the other way round. The check
+script needs the debug build (it reads Odysseus's report through `run-as`).
 
 **No motion:** Odysseus sets Android's three animation speeds to zero for the whole phone, so every
 screen opens and closes at once. This needs one permission from the PC (setup step 5). Set
@@ -143,9 +159,10 @@ screen opens and closes at once. This needs one permission from the PC (setup st
    can block USB commands.
 2. Turn on USB debugging: Settings > About phone > Software information > tap Build number seven
    times, then Settings > Developer options > USB debugging.
-3. Install Odysseus from the PC:
+3. Download `odysseus.apk` from the link above and install it from the PC (for the check script,
+   install `app-debug.apk` instead):
    ```
-   adb install app-debug.apk
+   adb install odysseus.apk
    ```
 4. Make it device owner. On Android 13:
    ```
@@ -246,10 +263,15 @@ during a break, Brave's site list, battery behaviour. Those need the F22 and the
 1. Test everything above on the F22 first.
 2. On the S23 FE, follow **Set up a phone**. Check the S23 FE-only items: Samsung Wallet, Bixby and
    Galaxy Store hidden, Camera and Gallery working, eSIM data working.
-3. When everything passes, set `"debugMode": false` in `policy.json`, build the release build, and
-   install it over the debug build with `adb install -r`. Odysseus re-applies itself right after: USB
-   debugging, factory reset from Settings and safe mode lock, and from then on the reset PIN is the
-   only way out. Later updates come from Google Play (see Next).
+3. When everything passes, set `"debugMode": false` in `policy.json` and push to `main`. Download the
+   new `odysseus.apk` and install it over the old one with `adb install -r odysseus.apk`. Odysseus
+   re-applies itself right after: USB debugging, factory reset from Settings and safe mode lock, and
+   from then on the reset PIN is the only way out.
+
+**Updates.** A locked phone installs apps only from Play Store, so tapping a downloaded
+`odysseus.apk` does nothing. While debug mode is on, `adb install -r odysseus.apk` from the PC
+updates in place. With debug mode off, USB debugging is locked too, so the phone keeps the build it
+has until it is reset (see Next).
 
 ## Undo
 
@@ -306,4 +328,5 @@ blocklist), and the report shows a FAIL.
 
 ## Next
 
-- Releases through Google Play: a push to `main` builds Odysseus and publishes it.
+- Updates on a locked phone: Odysseus could fetch and install new builds from the release link
+  itself (a device owner may install without asking), so phones stay current with debug mode off.
