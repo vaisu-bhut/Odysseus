@@ -16,8 +16,25 @@ android {
         // Android 13. Covers the Galaxy F22 (test phone) and the Galaxy S23 FE (Android 16).
         minSdk = 33
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        // Google Play needs a higher number for every upload. The release workflow sets it from the
+        // GitHub run; builds on this PC stay at 1.
+        val build = System.getenv("ODYSSEUS_VERSION_CODE")?.toIntOrNull() ?: 1
+        versionCode = build
+        versionName = "0.1.$build"
+    }
+
+    // The upload key for Google Play. The release workflow writes it from GitHub secrets and passes
+    // its path and passwords in these variables; it never lives in the repo.
+    val uploadKey = System.getenv("ODYSSEUS_UPLOAD_STORE_FILE")?.let { file(it) }?.takeIf { it.isFile }
+    signingConfigs {
+        if (uploadKey != null) {
+            create("upload") {
+                storeFile = uploadKey
+                storePassword = System.getenv("ODYSSEUS_UPLOAD_STORE_PASSWORD")
+                keyAlias = System.getenv("ODYSSEUS_UPLOAD_KEY_ALIAS")
+                keyPassword = System.getenv("ODYSSEUS_UPLOAD_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
@@ -27,10 +44,10 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Signed with this PC's own key (~/.android/debug.keystore), the same one the test builds
-            // use, so a release build installs over a test build in place. Back that file up: an app
-            // can only be updated with the key it was first installed with.
-            signingConfig = signingConfigs.getByName("debug")
+            // On GitHub: signed with the upload key, for Google Play. On this PC: signed with this
+            // PC's own key (~/.android/debug.keystore), the same one the test builds use, so a
+            // release build installs over a test build in place.
+            signingConfig = signingConfigs.findByName("upload") ?: signingConfigs.getByName("debug")
         }
     }
 
