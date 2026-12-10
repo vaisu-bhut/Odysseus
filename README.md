@@ -16,3 +16,14 @@ docs\         before locking the real phone: what can break, how to get out, wha
 - Before locking the real phone: [docs/s23-fe-risks-and-security.md](docs/s23-fe-risks-and-security.md)
 
 Notes, mail and messages use ordinary apps from Play Store (Google Keep, Gmail, Slack, Teams).
+
+## Requirements
+
+- Android 13 or newer, any brand, phone or tablet, with Google Play.
+- A PC with adb, once, to make Odysseus the device owner (README, Set up a phone).
+- No accounts on the phone during that step: sign out or factory reset first. A phone already
+  managed by a company or school cannot take Odysseus.
+
+## License
+
+MIT: anyone may use, change and share it. See [LICENSE](LICENSE).
